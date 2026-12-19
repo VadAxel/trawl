@@ -6,8 +6,6 @@ A local workbench for packet captures. trawl reads a pcap or pcapng file, recons
 them as a sortable, filterable table with a traffic map, a timeline, packet decoding, pattern search and content
 extraction. It runs on the Python standard library alone; an optional Rust core makes scanning roughly twenty times faster.
 
-Everything is processed on your own machine. Nothing is uploaded.
-
 ![trawl showing a capture: map on the left, streams in the table, one stream opened below](images/screenshot.png)
 
 ## Contents
