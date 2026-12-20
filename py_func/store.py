@@ -13,7 +13,7 @@ COLUMNS = (
     ("app", "B"), ("tlsv", "H"), ("name", "I"), ("ja3", "I"), ("ja3s", "I"), ("ja4", "I"), ("ja4s", "I"),
     ("ja4h", "I"), ("ja4x", "I"), ("ja4t", "I"), ("ja4ts", "I"), ("ja4ssh", "I"), ("l2", "I"),
     ("mark", "B"), ("tun", "I"), ("ta", "I"), ("tb", "I"), ("vlan", "H"),
-    ("hassh", "I"), ("hasshs", "I"), ("tid", "I"))
+    ("hassh", "I"), ("hasshs", "I"), ("tid", "I"), ("retr", "H"), ("ending", "B"))
 EXT = {"B": "u8", "H": "u16", "I": "u32", "Q": "u64", "d": "f64", "q": "i64"}
 FINGERPRINTS = ("ja3", "ja3s", "ja4", "ja4s", "ja4h", "ja4x", "ja4t", "ja4ts", "ja4ssh", "hassh", "hasshs")
 
@@ -40,7 +40,7 @@ class Store:
             raw = fh.read()
         self.ips = [raw[i + 1:i + 5] if raw[i] == 4 else raw[i + 1:i + 17] for i in range(0, len(raw), 17)]
         self.ips[0] = b""
-        for name in ("pkt_off.u64", "pkt_flow.u32", "flow_pk.u32"):       # read later, piece by piece
+        for name in ("pkt_off.u64", "pkt_flow.u32", "flow_pk.u32"):
             if not os.path.isfile(os.path.join(folder, name)):
                 raise FileNotFoundError(name)
         self.flow_ix = read_array(os.path.join(folder, "flow_ix.u64"), "Q")
@@ -119,3 +119,12 @@ class Store:
                 else:
                     queries[part[1]] = [int(part[2]), int(part[3])]
         return names, queries
+
+    def asks(self):
+        """asks.tsv -> (the stream of every line as it is written, the name it asked DNS for); nothing without the file."""
+        try:
+            with open(os.path.join(self.folder, "asks.tsv"), "rb") as fh:
+                cells = fh.read().decode("ascii", "replace").split()
+        except OSError:
+            return [], []
+        return cells[0::2], cells[1::2]

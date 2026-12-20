@@ -10,7 +10,10 @@ import socket
 _NAMES = {"2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O", "2.5.4.11": "OU",
           "2.5.4.5": "serialNumber", "2.5.4.9": "street", "2.5.4.17": "postalCode", "2.5.4.15": "businessCategory",
           "1.2.840.113549.1.9.1": "emailAddress", "0.9.2342.19200300.100.1.25": "DC",
-          "0.9.2342.19200300.100.1.1": "UID"}
+          "0.9.2342.19200300.100.1.1": "UID", "2.5.4.4": "SN", "2.5.4.42": "GN", "2.5.4.12": "title",
+          "2.5.4.97": "organizationIdentifier", "1.3.6.1.4.1.311.60.2.1.1": "jurisdictionL",
+          "1.3.6.1.4.1.311.60.2.1.2": "jurisdictionST", "1.3.6.1.4.1.311.60.2.1.3": "jurisdictionC"}
+_SPECIAL = ',+"\\<>;'
 _SIGS = {"1.2.840.113549.1.1.4": "md5WithRSA", "1.2.840.113549.1.1.5": "sha1WithRSA",
          "1.2.840.113549.1.1.11": "sha256WithRSA", "1.2.840.113549.1.1.12": "sha384WithRSA",
          "1.2.840.113549.1.1.13": "sha512WithRSA", "1.2.840.113549.1.1.10": "RSASSA-PSS",
@@ -65,23 +68,45 @@ def oid(raw):
     return ".".join(map(str, parts))
 
 
+def shown(s):
+    return "".join(c if c.isprintable() else "." for c in s)
+
+
 def text(b, e):
     raw = bytes(b[e[1]:e[2]])
-    if e[0] == 0x1E:                                         # BMPString
-        return raw.decode("utf-16-be", "replace")
-    return raw.decode("utf-8", "replace")
+    return shown(raw.decode("utf-16-be" if e[0] == 0x1E else "utf-8", "replace"))
 
 
-def name(b, p, end):
-    """RDNSequence -> 'CN=example, O=Org'."""
-    parts = []
+def attributes(b, p, end):
+    """RDNSequence -> one [(name, value), ...] per RDN, in DER order."""
+    rdns = []
     for rdn in children(b, p, end):
+        pairs = []
         for atv in children(b, rdn[1], rdn[2]):
             kv = children(b, atv[1], atv[2])
             if len(kv) >= 2 and kv[0][0] == 6:
                 key = oid(b[kv[0][1]:kv[0][2]])
-                parts.append("%s=%s" % (_NAMES.get(key, key), text(b, kv[1])))
-    return ", ".join(reversed(parts))
+                pairs.append((_NAMES.get(key, key), text(b, kv[1])))
+        if pairs:
+            rdns.append(pairs)
+    return rdns
+
+
+def escaped(v):
+    """An attribute value escaped as RFC 4514 asks."""
+    last = len(v) - 1
+    return "".join("\\" + c if c in _SPECIAL or (i == 0 and c in "# ") or (i == last and c == " ") else c
+                   for i, c in enumerate(v))
+
+
+def joined(rdns):
+    """RDNs -> 'CN=example, O=Org\\, Inc.'."""
+    return ", ".join("+".join("%s=%s" % (k, escaped(v)) for k, v in rdn) for rdn in reversed(rdns))
+
+
+def common_name(rdns):
+    """The most specific CN of a name, or ''."""
+    return next((v for rdn in reversed(rdns) for k, v in rdn if k == "CN"), "")
 
 
 def when(b, e):
@@ -116,8 +141,10 @@ def parse(der):
     if len(tbs) < 6:
         return None
     serial, sig, issuer, valid, subject, spki = tbs[:6]
+    issuer_rdns = attributes(der, issuer[1], issuer[2])
+    subject_rdns = attributes(der, subject[1], subject[2])
     out = {"der": der[:cert[2]], "serial": bytes(der[serial[1]:serial[2]]).hex(),
-           "issuer": name(der, issuer[1], issuer[2]), "subject": name(der, subject[1], subject[2]),
+           "issuer": joined(issuer_rdns), "subject": joined(subject_rdns), "issuer_cn": common_name(issuer_rdns),
            "self_signed": der[issuer[1]:issuer[2]] == der[subject[1]:subject[2]], "san": [], "ca": False}
     alg = children(der, sig[1], sig[2])
     key = oid(der[alg[0][1]:alg[0][2]]) if alg and alg[0][0] == 6 else ""
@@ -132,7 +159,7 @@ def parse(der):
         kind = oid(der[ids[0][1]:ids[0][2]]) if ids and ids[0][0] == 6 else ""
         out["key"] = _KEYS.get(kind, kind)
         if out["key"] == "RSA":
-            inner = tlv(der, pk[1][1] + 1, pk[1][2])                    # BIT STRING: skip the unused-bits byte
+            inner = tlv(der, pk[1][1] + 1, pk[1][2])
             ints = children(der, inner[1], inner[2]) if inner else []
             if ints:
                 out["key"] = "RSA %d" % ((ints[0][2] - ints[0][1] - (1 if der[ints[0][1]] == 0 else 0)) * 8)
@@ -154,7 +181,7 @@ def parse(der):
                 for g in children(der, names[1], names[2]) if names else []:
                     raw = bytes(der[g[1]:g[2]])
                     if g[0] in (0x81, 0x82, 0x86):
-                        out["san"].append(raw.decode("latin-1"))
+                        out["san"].append(shown(raw.decode("latin-1")))
                     elif g[0] == 0x87 and len(raw) in (4, 16):
                         out["san"].append(socket.inet_ntop(socket.AF_INET if len(raw) == 4 else socket.AF_INET6, raw))
             elif key == "2.5.29.19":
@@ -163,8 +190,7 @@ def parse(der):
                 out["ca"] = bool(first and first[0][0] == 1 and der[first[0][1]] != 0)
     out["sha1"] = hashlib.sha1(out["der"]).hexdigest()
     out["sha256"] = hashlib.sha256(out["der"]).hexdigest()
-    cn = [p[3:] for p in out["subject"].split(", ") if p.startswith("CN=")]
-    out["cn"] = cn[0] if cn else (out["san"][0] if out["san"] else out["subject"])
+    out["cn"] = common_name(subject_rdns) or (out["san"][0] if out["san"] else out["subject"])
     return out
 
 

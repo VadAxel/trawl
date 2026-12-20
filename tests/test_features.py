@@ -100,10 +100,10 @@ def test_ipv6_tunnels(tmp_path):
     a6, b6 = ip6("2001:db8::1"), ip6("2001:db8::2")
     v6 = ipv6(a6, b6, 6, tcp(40000, 443, 0x02))
     w = CaptureWriter(str(tmp_path / "t.pcap"))
-    w.write(1.0, eth(ipv4(OA, OB, 41, v6)))                                       # 6in4
-    w.write(2.0, eth(ipv4(OA, OB, 17, synth.teredo(v6, origin=True, auth=True))))  # same flow, now in Teredo
-    w.write(3.0, frame6(ipv6(a6, b6, 4, inner(1, True, 0x02))))                   # 4in6
-    w.write(4.0, frame6(ipv6(a6, b6, 41, ipv6(b6, a6, 17, udp(5000, 6000, b"x")))))  # 6in6
+    w.write(1.0, eth(ipv4(OA, OB, 41, v6)))
+    w.write(2.0, eth(ipv4(OA, OB, 17, synth.teredo(v6, origin=True, auth=True))))
+    w.write(3.0, frame6(ipv6(a6, b6, 4, inner(1, True, 0x02))))
+    w.write(4.0, frame6(ipv6(a6, b6, 41, ipv6(b6, a6, 17, udp(5000, 6000, b"x")))))
     w.close()
     store, s = scan(tmp_path / "t.pcap", tmp_path)
     rows = sorted((s.row(i) for i in range(store.n)), key=lambda r: r[1])
@@ -115,7 +115,7 @@ def test_ipv6_tunnels(tmp_path):
 def test_link_layer_wrappers_and_vlan(tmp_path):
     w = CaptureWriter(str(tmp_path / "t.pcap"))
     w.write(1.0, eth(inner(1, True, 0x02), vlan=(10,)))
-    w.write(2.0, eth(ipv4(A, B, 6, tcp(40001, 80, 0x02)), vlan=(100, 20)))            # QinQ: the outer tag counts
+    w.write(2.0, eth(ipv4(A, B, 6, tcp(40001, 80, 0x02)), vlan=(100, 20)))
     w.write(3.0, eth(synth.pppoe(ipv4(A, B, 6, tcp(40002, 80, 0x02))), ethertype=0x8864))
     w.write(4.0, eth(synth.mpls(ipv4(A, B, 6, tcp(40003, 80, 0x02)), (5, 6, 7)), ethertype=0x8847))
     w.write(5.0, eth(synth.pbb(eth(ipv4(A, B, 6, tcp(40004, 80, 0x02))), 9), ethertype=0x88E7))
@@ -131,16 +131,16 @@ def test_link_layer_wrappers_and_vlan(tmp_path):
 
 def test_things_that_only_look_like_tunnels(tmp_path):
     w = CaptureWriter(str(tmp_path / "t.pcap"))
-    w.write(1.0, eth(ipv4(A, B, 17, udp(4789, 4789, b"\x00" * 30))))                  # VXLAN port, no VNI flag
-    w.write(2.0, eth(ipv4(A, B, 17, udp(40000, 2152, b"\x30\x01" + bytes(20)))))      # GTP echo, not a G-PDU
+    w.write(1.0, eth(ipv4(A, B, 17, udp(4789, 4789, b"\x00" * 30))))
+    w.write(2.0, eth(ipv4(A, B, 17, udp(40000, 2152, b"\x30\x01" + bytes(20)))))
     w.write(3.0, eth(ipv4(A, B, 17, udp(3544, 53000, b"hello there, not ipv6" * 3))))
-    w.write(4.0, eth(ipv4(A, B, 47, struct.pack("!HH", 0, 0x9999) + bytes(40))))      # GRE with an unknown payload
-    w.write(5.0, eth(ipv4(A, B, 4, b"\x60" + bytes(39))))                             # says IPv4, is not
-    w.write(6.0, eth(ipv4(A, B, 17, udp(1701, 1701, b"\xc8\x02" + bytes(20)))))       # L2TP control
-    w.write(7.0, eth(ipv4(A, B, 47, synth.gre(inner(1, True, 0x02)), frag=0x2001)))  # a later fragment
+    w.write(4.0, eth(ipv4(A, B, 47, struct.pack("!HH", 0, 0x9999) + bytes(40))))
+    w.write(5.0, eth(ipv4(A, B, 4, b"\x60" + bytes(39))))
+    w.write(6.0, eth(ipv4(A, B, 17, udp(1701, 1701, b"\xc8\x02" + bytes(20)))))
+    w.write(7.0, eth(ipv4(A, B, 47, synth.gre(inner(1, True, 0x02)), frag=0x2001)))
     w.close()
     store, s = scan(tmp_path / "t.pcap", tmp_path)
-    assert store.n == 6 and not any(store.tun) and len(s.match("is:tunnel")) == 0      # both GRE packets are one flow
+    assert store.n == 6 and not any(store.tun) and len(s.match("is:tunnel")) == 0
     assert sorted(set(store.proto)) == [4, 17, 47]
 
 
@@ -155,8 +155,6 @@ def test_tunnel_depth_is_limited(tmp_path):
     r = s.row(0)
     assert r[31] == "/".join(["ipip"] * 8) and r[7] == "IP-in-IP" and r[2] == "192.0.2.1"
 
-
-# ------------------------------------------------------------------------------------ protocol names
 
 def _mysql():
     body = b"\x0a8.0.36\x00" + bytes(40)
@@ -191,7 +189,7 @@ def _stun():
 
 
 def _quic():
-    return b"\xc3\x00\x00\x00\x01\x08" + bytes(8) + b"\x00" + bytes(1185)
+    return b"\xc3\x00\x00\x00\x01\x08" + bytes(8) + b"\x00\x00\x44\x9e" + bytes(1182)
 
 
 def _ike():
@@ -220,7 +218,6 @@ def _pg():
     return struct.pack("!I", len(body) + 4) + body
 
 
-# (name, transport, server port, what the client says first, what the server says first, flags it must have)
 TALKS = [
     ("smtp", 6, 25, b"EHLO client.example\r\n", b"220 mail.example ESMTP Postfix\r\n", ""),
     ("smtp", 6, 2526, b"EHLO client.example\r\n", b"220 welcome\r\n", "offport"),
@@ -273,7 +270,7 @@ TALKS = [
     ("syslog", 17, 514, b"<34>Oct 11 22:14:15 host su: failed", b"", ""),
     ("ssdp", 17, 1900, b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n", b"", ""),
     ("sip", 17, 5060, b"INVITE sip:bob@example SIP/2.0\r\nVia: x\r\n\r\n", b"SIP/2.0 100 Trying\r\n\r\n", ""),
-    ("radius", 17, 1812, b"\x01\x07\x00\x2c" + bytes(40), b"", ""),
+    ("radius", 17, 1812, b"\x01\x07\x00\x2c" + bytes(16) + b"\x01\x06axel\x04\x06\x0a\x00\x00\x01\x20\x0cnas-01.lab", b"", ""),
     ("bittorrent", 17, 6881, b"d1:ad2:id20:" + bytes(20) + b"e1:q4:ping1:t2:aa1:y1:qe", b"", ""),
     ("netflow", 17, 2055, b"\x00\x05\x00\x01" + bytes(20 + 48), b"", ""),
     ("mdns", 17, 5353, synth.dns_query("printer.local"), b"", ""),
@@ -301,7 +298,7 @@ def talks_capture(path, fmt="pcap"):
 
             w.write(t, seg(True, 0x02))
             w.write(t + 0.01, seg(False, 0x12))
-            first = name in ("smtp", "ftp", "pop3", "imap", "mysql")       # the server speaks first
+            first = name in ("smtp", "ftp", "pop3", "imap", "mysql")
             for k, (to_srv, data) in enumerate(((False, reply), (True, hello)) if first else ((True, hello), (False, reply))):
                 if data:
                     w.write(t + 0.02 + k * 0.01, seg(to_srv, 0x18, data))
@@ -315,7 +312,7 @@ def talks_capture(path, fmt="pcap"):
             if name == "dhcp":
                 c, srv, cport = ip4("0.0.0.0"), ip4("255.255.255.255"), 68
             w.write(t, eth(ipv4(c, srv, 17, udp(cport, port, hello))))
-            if name == "dhcp":                                             # the address it asked for, in use
+            if name == "dhcp":
                 w.write(t + 0.5, eth(ipv4(ip4("10.1.1.77"), ip4("10.1.1.1"), 1, b"\x08\x00" + bytes(6))))
             if reply:
                 w.write(t + 0.01, eth(ipv4(srv, c, 17, udp(port, cport, reply))))
@@ -370,24 +367,22 @@ def test_malformed_packets_mark_the_flow(tmp_path):
     good = ipv4(A, B, 6, tcp(40000, 80, 0x18, b"hello"))
     w.write(1.0, eth(good))
     short = bytearray(ipv4(A, B, 6, tcp(40001, 80, 0x18, b"hello")))
-    short[2:4] = struct.pack("!H", 900)                                   # says 900 bytes, has 45
+    short[2:4] = struct.pack("!H", 900)
     w.write(2.0, eth(bytes(short)))
     doff = bytearray(ipv4(A, B, 6, tcp(40002, 80, 0x18, b"hello")))
-    doff[32] = 0x20                                                       # TCP header of 8 bytes
+    doff[32] = 0x20
     w.write(3.0, eth(bytes(doff)))
-    w.write(4.0, eth(ipv4(A, B, 17, struct.pack("!HHHH", 40003, 9, 3, 0) + b"hello")))   # UDP length 3
+    w.write(4.0, eth(ipv4(A, B, 17, struct.pack("!HHHH", 40003, 9, 3, 0) + b"hello")))
     cut = eth(ipv4(A, B, 6, tcp(40004, 80, 0x18, b"x" * 400)))
-    w.write(5.0, cut[:100], wire_len=len(cut))                            # cut by the snap length: not damage
+    w.write(5.0, cut[:100], wire_len=len(cut))
     tso = bytearray(ipv4(A, B, 6, tcp(40005, 80, 0x18, b"y" * 400)))
-    tso[2:4] = b"\x00\x00"                                                # length 0 from segmentation offload
+    tso[2:4] = b"\x00\x00"
     w.write(6.0, eth(bytes(tso)))
     w.close()
     store, s = scan(tmp_path / "t.pcap", tmp_path)
     assert sorted(s.row(i)[3] for i in s.match("is:damaged")) == [40001, 40002, 40003]
     assert store.n == 6
 
-
-# ------------------------------------------------------------------------------------ damaged files
 
 def _plain(path, fmt, n=400, **kw):
     w = CaptureWriter(str(path), fmt=fmt, **kw)
@@ -432,7 +427,7 @@ def test_damaged_files_are_read_past_the_damage(tmp_path, fmt, kw):
         assert m["warnings"], name
         if name == "twice":
             assert m["damaged"] == 2
-        for i in range(0, store.meta["packets"], 37):          # what was kept can still be opened
+        for i in range(0, store.meta["packets"], 37):
             assert store.offsets([i])[0] < os.path.getsize(path)
 
 
@@ -472,8 +467,6 @@ def test_resync_agrees_with_a_plain_search(tmp_path):
                 assert quick == slow, (trial, at, quick, slow)
 
 
-# ------------------------------------------------------------------------------------ names for nothing
-
 def random_payloads(count, seed):
     """-> [(bytes, source port, destination port)]: any length up to 1500, the lengths some rules key on made common."""
     rnd = random.Random(seed)
@@ -494,27 +487,27 @@ def test_random_bytes_rarely_get_a_name():
 
 
 def test_names_need_more_than_a_lucky_byte():
-    ntp = lambda *head: bytes(head) + bytes(48 - len(head))                                  # noqa: E731
-    assert detect.udp(ntp(0x23, 200, 99, 0x55), 48, 40000, 4123) == detect.NONE              # stratum, poll, precision
-    assert detect.udp(ntp(0x23, 200, 99, 0x55), 48, 40000, 123) == detect.NTP                # ... not asked on its port
+    ntp = lambda *head: bytes(head) + bytes(48 - len(head))
+    assert detect.udp(ntp(0x23, 200, 99, 0x55), 48, 40000, 4123) == detect.NONE
+    assert detect.udp(ntp(0x23, 200, 99, 0x55), 48, 40000, 123) == detect.NTP
     assert detect.udp(ntp(0x23, 2, 10, 0xEC), 48, 40000, 4123) == detect.NTP
     assert detect.udp(ntp(0x23), 48, 40000, 4123) == detect.NTP
     for head in ((0x23, 17, 10, 0xEC), (0x23, 2, 18, 0xEC), (0x23, 2, 10, 0x7F), (0x00, 2, 10, 0xEC), (0x26, 2, 10, 0xEC)):
         assert detect.udp(ntp(*head), 48, 40000, 4123) == detect.NONE, head
     krb = b"\x6a\x1e\x30\x1c" + bytes(28)
     assert detect.udp(krb, 32, 40000, 88) == detect.KERBEROS
-    assert detect.udp(b"\x6a\x1e\x31\x1c" + bytes(28), 32, 40000, 88) == detect.NONE         # no SEQUENCE inside
+    assert detect.udp(b"\x6a\x1e\x31\x1c" + bytes(28), 32, 40000, 88) == detect.NONE
     assert detect.udp(b"j\x1e" + b"ust some text that is 32 long.", 32, 40000, 88) == detect.NONE
     assert detect.tcp(struct.pack("!I", 32) + krb, 36, 40000, 88) == detect.KERBEROS
     assert detect.tcp(struct.pack("!I", 32) + b"\x6a\x1e\x31\x1c" + bytes(28), 36, 40000, 88) == detect.NONE
-    assert detect.tcp(struct.pack("!I", 32) + b"\x6a\x1d\x30\x1c" + bytes(28), 36, 40000, 88) == detect.NONE   # wrong length
+    assert detect.tcp(struct.pack("!I", 32) + b"\x6a\x1d\x30\x1c" + bytes(28), 36, 40000, 88) == detect.NONE
     data = b"\x04\x00\x00\x00" + bytes(60)
     assert detect.udp(data, 64, 40000, 41000) == detect.WIREGUARD
-    for at in (12, 13, 14, 15):                                                              # a counter beyond 2^32
+    for at in (12, 13, 14, 15):
         assert detect.udp(data[:at] + b"\x01" + data[at + 1:], 64, 40000, 41000) == detect.NONE
     assert detect.udp(data[:8] + b"\xff\xff\xff\xff" + data[12:], 64, 40000, 41000) == detect.WIREGUARD
-    assert detect.udp(b"\x04\x00\x00\x00" + bytes(8), 32, 40000, 41000) == detect.NONE       # too little of it captured
+    assert detect.udp(b"\x04\x00\x00\x00" + bytes(8), 32, 40000, 41000) == detect.NONE
     assert detect.tcp(b"\xff\xfb\x18", 3, 40000, 23) == detect.TELNET
     assert detect.tcp(b"\xff\xfd\x3f", 3, 40000, 23) == detect.TELNET
-    assert detect.tcp(b"\xff\xfb\x99", 3, 40000, 23) == detect.NONE                          # no such option
+    assert detect.tcp(b"\xff\xfb\x99", 3, 40000, 23) == detect.NONE
     assert detect.tcp(b"\xff\xfd\x40", 3, 40000, 23) == detect.NONE

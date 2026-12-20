@@ -9,6 +9,8 @@ import os
 import shutil
 import struct
 import subprocess
+import time
+import types
 import urllib.parse
 import wave
 
@@ -84,7 +86,7 @@ def by_kind(items, kind):
     return [i for i in items if i["kind"] == kind]
 
 
-BODY = bytes(range(256)) * 40                                             # 10240 bytes that do not compress to nothing
+BODY = bytes(range(256)) * 40
 EXE = b"MZ\x90\x00" + bytes(3000)
 
 
@@ -94,7 +96,7 @@ def test_http(tmp_path):
     c.c2s(b"GET /files/report.pdf?x=1 HTTP/1.1\r\nHost: files.example\r\nUser-Agent: curl/8\r\n"
           b"Authorization: Basic YXhlbDpodW50ZXIy\r\n\r\n")
     c.s2c(b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: %d\r\n\r\n" % len(BODY) + BODY,
-          order=[2, 0, 1], twice=True)                                    # out of order and retransmitted
+          order=[2, 0, 1], twice=True)
     packed = gzip.compress(b"<html>hello</html>" * 50)
     chunks = b"".join(b"%x\r\n%s\r\n" % (len(packed[i:i + 100]), packed[i:i + 100]) for i in range(0, len(packed), 100))
     c.c2s(b"GET /page HTTP/1.1\r\nHost: files.example\r\n\r\n")
@@ -190,7 +192,7 @@ def test_ssh_host_key_and_hassh(tmp_path):
     c.s2c(b"SSH-2.0-dropbear_2022.83\r\n" + kexinit(lists_s))
     c.c2s(_ssh_packet(b"\x1e" + _string(bytes(32))))
     c.s2c(_ssh_packet(b"\x1f" + _string(blob) + _string(bytes(32)) + _string(bytes(83))) + _ssh_packet(b"\x15"))
-    c.s2c(os.urandom(200))                                                # encrypted from here on
+    c.s2c(os.urandom(200))
     c.close()
     w.close()
     s, reader = opened(tmp_path / "c.pcap", tmp_path)
@@ -199,7 +201,6 @@ def test_ssh_host_key_and_hassh(tmp_path):
     assert ssh[0]["text"] == "client SSH-2.0-OpenSSH_9.6" and ssh[1]["text"] == "server SSH-2.0-dropbear_2022.83"
     want = hashlib.md5(b";".join(lists_c[i] for i in (0, 2, 4, 6))).hexdigest()
     assert ["hassh", want] in ssh[0]["fields"]
-    # the scan knows it too: a column, a filter and a group
     flow = s.match("port:22")[0]
     assert s.row(flow)[37] == want and s.match("hassh:=" + want) == s.match("port:22") and len(s.match("fp:" + want)) == 1
     assert [r[0] for r in s.groups("", "hassh")["rows"] if r[0]] == [want] and s.row(flow)[38] == s.store.strings[s.store.hasshs[flow]] != ""
@@ -221,7 +222,7 @@ def test_ftp_session_and_its_data_connection(tmp_path):
     c.c2s(b"CWD /pub\r\n")
     c.s2c(b"250 ok\r\n")
     c.c2s(b"PASV\r\n")
-    c.s2c(b"227 Entering Passive Mode (203,0,113,9,195,80)\r\n")           # port 50000
+    c.s2c(b"227 Entering Passive Mode (203,0,113,9,195,80)\r\n")
     c.c2s(b"RETR tool.bin\r\n")
     c.s2c(b"150 Opening\r\n")
     d = Conn(w, "10.0.0.5", "203.0.113.9", 40001, 50000, t=c.t + 0.1)
@@ -229,7 +230,7 @@ def test_ftp_session_and_its_data_connection(tmp_path):
     d.close()
     c.t = d.t + 0.1
     c.s2c(b"226 Transfer complete\r\n")
-    c.c2s(b"PORT 10,0,0,5,156,64\r\n")                                     # active: 10.0.0.5:40000 is taken, use 40000+
+    c.c2s(b"PORT 10,0,0,5,156,64\r\n")
     c.s2c(b"200 ok\r\n")
     c.c2s(b"STOR notes.txt\r\n")
     c.close()
@@ -238,7 +239,7 @@ def test_ftp_session_and_its_data_connection(tmp_path):
     items, _ = got(s, reader, 21)
     assert by_kind(items, "login")[0]["text"] == "axel / hunter2"
     files = by_kind(items, "file")
-    assert [(f["text"], f["info"]) for f in files] == [("tool.bin", "download"), ("notes.txt", "upload, data not captured")]
+    assert [(f["text"], f["info"]) for f in files] == [("tool.bin", "download, 3.0 kB"), ("notes.txt", "upload, data not captured")]
     assert extract.payload(s, reader, files[0]) == EXE and extract.payload(s, reader, files[1]) == b""
     assert by_kind(items, "ftp")[0]["text"] == "220 ProFTPD ready"
 
@@ -375,7 +376,7 @@ def test_small_readers(tmp_path):
     assert texts("app:sip proto:udp")[0] == ("sip", "INVITE sip:bob@example SIP/2.0")
     assert texts("app:http port:8080")[1] == ("login", "a / b")
     assert texts("app:imap") == [("login", "axel / secret")]
-    for i in range(s.n):                                                  # nothing in there may raise
+    for i in range(s.n):
         extract.items(s, reader, i)
 
 
@@ -384,6 +385,18 @@ def test_dns_answers(tmp_path):
     w.write(1.0, eth(ipv4(ip4("10.0.0.5"), ip4("10.0.0.1"), 17, udp(40000, 53, synth.dns_query("www.example.com")))))
     w.write(1.1, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.5"), 17, udp(53, 40000, synth.dns_response(
         "www.example.com", [ip4("93.184.216.34")], cname="edge.example.net")))))
+    w.close()
+    s, reader = opened(tmp_path / "c.pcap", tmp_path)
+    items, _ = got(s, reader, 53)
+    assert [i["text"] for i in items] == ["www.example.com CNAME edge.example.net", "edge.example.net A 93.184.216.34"]
+
+
+def test_dns_answers_of_a_datagram_cut_by_the_snap_length(tmp_path):
+    w = CaptureWriter(str(tmp_path / "c.pcap"))
+    w.write(1.0, eth(ipv4(ip4("10.0.0.5"), ip4("10.0.0.1"), 17, udp(40000, 53, synth.dns_query("www.example.com")))))
+    answer = eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.5"), 17, udp(53, 40000, synth.dns_response(
+        "www.example.com", [ip4("93.184.216.34"), ip4("93.184.216.35")], cname="edge.example.net"))))
+    w.write(1.1, answer[:-2], wire_len=len(answer))
     w.close()
     s, reader = opened(tmp_path / "c.pcap", tmp_path)
     items, _ = got(s, reader, 53)
@@ -401,7 +414,7 @@ def test_garbage_never_raises(tmp_path):
               b"* OK\r\n* 1 FETCH (BODY[] {99999}\r\n", b"* OK\r\n* 2 FETCH (BODY[]<7> {3}\r\nabc BODY[TEXT] {2}\r\n",
               b"INVITE sip:a@b SIP/2.0\r\nCall-ID: x\r\nContent-Type: application/sdp\r\n\r\nv=0\r\nc=IN IP4 203.0.113.9\r\n"
               b"m=audio 1000 RTP/AVP 0\r\n", b"SIP/2.0 200 OK\r\nCall-ID: x\r\nCSeq: 1 INVITE\r\nl: 99\r\n\r\n"]
-    for k in range(40):                                                   # ... and what the SDP above points at
+    for k in range(40):
         w.write(900.0 + k, eth(ipv4(ip4("10.0.9.9"), ip4("203.0.113.9"), 17,
                                     udp(1000, 1000, bytes([0x80 | rnd.randrange(64)]) + bytes(rnd.randrange(256) for _ in range(rnd.randrange(60)))))))
     for n in range(140):
@@ -437,8 +450,6 @@ def test_overlapping_retransmissions_lose_nothing(tmp_path):
     assert t.data[0] == data and t.lost == 0
 
 
-# ---- SMB: the files that were read and written ---------------------------------------------------------------
-
 def _pad8(b):
     return b + bytes(-len(b) % 8)
 
@@ -469,7 +480,6 @@ class Smb:
         self.mid += 1
         return self.mid
 
-    # bodies
     @staticmethod
     def create_req(name):
         raw = name.encode("utf-16-le")
@@ -503,7 +513,6 @@ class Smb:
     def close_resp(size=None):
         return struct.pack("<HHI", 60, 0 if size is None else 1, 0) + bytes(32) + struct.pack("<QQI", size or 0, size or 0, 0x20 if size is not None else 0)
 
-    # whole exchanges
     def both(self, cmd, req, resp, tree=0, status=0, **kw):
         mid = self.next()
         self.c.c2s(self.frame(self.msg(cmd, req, mid, tree)))
@@ -560,16 +569,16 @@ def smb_capture(path):
     s = Smb(c).start()
     ipc = s.tree(r"\\fs01\IPC$", 2)
     pipe = s.open(ipc, "srvsvc", 0)
-    s.write(ipc, pipe, 0, b"\x05\x00\x0b\x03" + bytes(60))             # DCE/RPC on a pipe is no file
+    s.write(ipc, pipe, 0, b"\x05\x00\x0b\x03" + bytes(60))
     s.read(ipc, pipe, 0, b"\x05\x00\x0c\x03" + bytes(60))
     s.close(ipc, pipe)
     t = s.tree(r"\\fs01\finance")
-    s.fetch(t, r"budget\2026.xlsx", BODY)                               # read front to back
-    up = s.open(t, r"tools\up date.exe", 0)                             # written in pieces
+    s.fetch(t, r"budget\2026.xlsx", BODY)
+    up = s.open(t, r"tools\up date.exe", 0)
     for off in range(0, len(EXE), 1024):
         s.write(t, up, off, EXE[off:off + 1024])
     s.close(t, up, len(EXE))
-    a, b = s.open(t, "a.bin", len(BODY)), s.open(t, "b.bin", 6000)      # two at once, answers out of turn
+    a, b = s.open(t, "a.bin", len(BODY)), s.open(t, "b.bin", 6000)
     other = bytes(reversed(BODY[:6000]))
     m1, m2, m3 = s.next(), s.next(), s.next()
     c.c2s(s.frame(s.msg(8, s.read_req(a, 0, 5000), m1, t)) + s.frame(s.msg(8, s.read_req(b, 0, 6000), m2, t))
@@ -578,29 +587,29 @@ def smb_capture(path):
     c.s2c(s.frame(s.msg(8, s.read_resp(BODY[:5000]), m1, t, True)))
     s.close(t, a)
     s.close(t, b)
-    lap = s.open(t, "overlap.dat", len(BODY))                           # ranges that overlap, one read twice
+    lap = s.open(t, "overlap.dat", len(BODY))
     for lo, hi in ((0, 3000), (2000, 6000), (5000, 10240), (0, 100)):
         s.read(t, lap, lo, BODY[lo:hi])
     s.close(t, lap)
-    ff = b"\xff" * 16                                                   # open + read + close in one message
+    ff = b"\xff" * 16
     m1, m2, m3 = s.next(), s.next(), s.next()
     got = s.fid()
     c.c2s(s.frame(s.msg(5, s.create_req("one.txt"), m1, t), s.msg(8, s.read_req(ff, 0, 4096), m2, t, related=True),
                   s.msg(6, s.close_req(ff), m3, t, related=True)))
     c.s2c(s.frame(s.msg(5, s.create_resp(got, 11), m1, t, True), s.msg(8, s.read_resp(b"hello world"), m2, t, True),
                   s.msg(6, s.close_resp(), m3, t, True)))
-    again = s.open(t, "second.txt", 5, fid=got)                         # the server hands out the same id again
+    again = s.open(t, "second.txt", 5, fid=got)
     s.read(t, again, 0, b"again")
     s.close(t, again)
     s.fetch(t, "shuffled.bin", BODY, step=8192, order=[3, 1, 0, 2], twice=True)
-    part = s.open(t, "big.iso", 1 << 30)                                # only the start of it is looked at
+    part = s.open(t, "big.iso", 1 << 30)
     s.read(t, part, 0, BODY[:4096])
     s.close(t, part)
     gone = s.open(t, "nothing.txt", 10)
-    s.both(8, s.read_req(gone, 10, 100), struct.pack("<HBBI", 9, 0, 0, 0) + b"\x00", tree=t, status=0xC0000011)     # end of file
+    s.both(8, s.read_req(gone, 10, 100), struct.pack("<HBBI", 9, 0, 0, 0) + b"\x00", tree=t, status=0xC0000011)
     s.close(t, gone)
-    s.both(8, s.read_req(b"\x77" * 16, 64, 5), s.read_resp(b"early"), tree=t)                    # opened before the capture
-    slow = s.open(t, "slow.txt", 4)                                     # "wait", and then the answer
+    s.both(8, s.read_req(b"\x77" * 16, 64, 5), s.read_resp(b"early"), tree=t)
+    slow = s.open(t, "slow.txt", 4)
     mid = s.next()
     c.c2s(s.frame(s.msg(8, s.read_req(slow, 0, 4), mid, t)))
     c.s2c(s.frame(s.msg(8, struct.pack("<HBBI", 9, 0, 0, 0) + b"\x00", mid, t, True, 0x103, later=True)))
@@ -650,21 +659,21 @@ def test_smb_with_a_hole_and_a_cut_capture(tmp_path):
     t = s.tree(r"\\fs01\finance")
     f = s.open(t, "holed.bin", len(BODY))
     s.read(t, f, 0, BODY[:5000])
-    s.read(t, f, 5000, BODY[5000:], drop=2)                             # a segment of this answer is lost
+    s.read(t, f, 5000, BODY[5000:], drop=2)
     s.close(t, f)
-    s.fetch(t, "after.bin", BODY)                                       # ... and the session is still in step
+    s.fetch(t, "after.bin", BODY)
     g = s.open(t, "cut.bin", len(BODY))
     mid = s.next()
     c.c2s(s.frame(s.msg(8, s.read_req(g, 0, len(BODY)), mid, t)))
     answer = s.frame(s.msg(8, s.read_resp(BODY), mid, t, True))
-    c.s2c(answer[:3000])                                                # the capture stops here
+    c.s2c(answer[:3000])
     w.close()
     s, reader = opened(tmp_path / "c.pcap", tmp_path)
     items, talk = got(s, reader, 445)
     files = smb_files(items)
     assert talk.lost == 1000 and talk.gaps[1] and by_kind(items, "note")[0]["text"] == "1.0 kB missing from the capture"
     holed = files[("holed.bin", "download")]
-    lo = 5000 + 2000 - 4 - 64 - 16                                      # where the third segment of that answer starts in the file
+    lo = 5000 + 2000 - 4 - 64 - 16
     assert len(holed["data"]) == len(BODY) and ["complete", "no"] in holed["fields"]
     assert ["missing", "1.0 kB: %d-%d" % (lo, lo + 999)] in holed["fields"] and ["bytes seen", str(len(BODY) - 1000)] in holed["fields"]
     assert holed["data"] == BODY[:lo] + bytes(1000) + BODY[lo + 1000:]
@@ -678,7 +687,7 @@ def test_smb_that_cannot_be_read(tmp_path):
     w = CaptureWriter(str(tmp_path / "c.pcap"))
     c = Conn(w, "10.0.0.5", "10.0.0.20", 40000, 445)
     s = Smb(c).start()
-    for k in range(6):                                                  # SMB3 encryption: a transform header, then noise
+    for k in range(6):
         blob = b"\xfdSMB" + os.urandom(16) + os.urandom(16) + struct.pack("<IHHQ", 300, 0, 1, s.sess) + os.urandom(300)
         c.say(k % 2, b"\x00" + struct.pack("!I", len(blob))[1:] + blob)
     c.close()
@@ -700,7 +709,7 @@ def smb1_capture(path):
     w = CaptureWriter(str(path))
     c = Conn(w, "10.0.0.5", "10.0.0.21", 40000, 139, mss=1400)
     andx = b"\xff\x00\x00\x00"
-    c.c2s(b"\x81\x00\x00\x44" + bytes(68))                              # NetBIOS session request
+    c.c2s(b"\x81\x00\x00\x44" + bytes(68))
     c.s2c(b"\x82\x00\x00\x00")
 
     def both(cmd, words, data, rwords, rdata, tid, **kw):
@@ -751,9 +760,7 @@ def test_smb1_files(tmp_path):
     assert exe["data"] == EXE and "exe" in exe["info"] and len(files) == 2
 
 
-# ---- IMAP: messages fetched and uploaded -----------------------------------------------------------------------
-
-LETTER = MAIL.replace(b"\r\n..", b"\r\n.")                                 # as it lies in a mailbox: no dot stuffing
+LETTER = MAIL.replace(b"\r\n..", b"\r\n.")
 
 
 def note(subject, text, sender="carol@example.org"):
@@ -765,7 +772,7 @@ def imap_capture(path, **kw):
     w = CaptureWriter(str(path))
     c = Conn(w, "10.0.0.7", "203.0.113.143", 40000, 143, mss=900)
     c.s2c(b"* OK [CAPABILITY IMAP4rev1 LITERAL+ AUTH=PLAIN] ready\r\n")
-    c.c2s(b"a1 LOGIN {4}\r\n")                                            # name and password as literals
+    c.c2s(b"a1 LOGIN {4}\r\n")
     c.s2c(b"+ go on\r\n")
     c.c2s(b"axel {7}\r\n")
     c.s2c(b"+ go on\r\n")
@@ -800,7 +807,7 @@ def imap_capture(path, **kw):
     c.c2s(sent + b"\r\n")
     c.s2c(b"a10 OK [APPENDUID 1 9] done\r\n")
     draft = note("a draft", b"x LOGIN evil trap\r\n", "axel@example.se")
-    c.c2s(b"a11 APPEND Drafts {%d+}\r\n" % len(draft) + draft + b"\r\n")   # LITERAL+: no waiting for the server
+    c.c2s(b"a11 APPEND Drafts {%d+}\r\n" % len(draft) + draft + b"\r\n")
     c.s2c(b"a11 OK done\r\n")
     c.c2s(b"a12 LOGOUT\r\n")
     c.s2c(b"* BYE\r\na12 OK\r\n")
@@ -810,7 +817,7 @@ def imap_capture(path, **kw):
 
 def test_imap_messages(tmp_path):
     w, (two, three, four, five, sent, draft) = imap_capture(tmp_path / "c.pcap")
-    p = Conn(w, "10.0.0.8", "203.0.113.143", 40001, 143, t=2000.0)        # the SASL ways to log in
+    p = Conn(w, "10.0.0.8", "203.0.113.143", 40001, 143, t=2000.0)
     p.s2c(b"* OK ready\r\n")
     p.c2s(b"b1 AUTHENTICATE PLAIN\r\n")
     p.s2c(b"+ \r\n")
@@ -853,11 +860,9 @@ def test_imap_with_a_hole(tmp_path):
     mails = {m["text"]: m for m in by_kind(items, "mail")}
     first = [m for m in by_kind(items, "mail") if ["imap", "message 1, uid 101"] in m["fields"]][0]
     assert ["complete", "no"] in first["fields"] and len(first["data"]) == len(LETTER) and first["data"].count(b"\x00") >= 900
-    assert mails["second"]["data"] == two and mails["third"]["data"] == three          # the stream stays in step
+    assert mails["second"]["data"] == two and mails["third"]["data"] == three
     assert ["complete", "no"] not in mails["second"]["fields"] and len(mails) == 8
 
-
-# ---- SIP: calls, their audio, registrations ----------------------------------------------------------------------
 
 ULAW = extract._G711[0]
 ALAW = extract._G711[8]
@@ -925,26 +930,26 @@ def sip_capture(path):
         'response="6629fae49393a05397450978507c4ef1", algorithm=MD5')))
     down(sip_msg("SIP/2.0 200 OK", "reg-1@10.0.0.5", "2 REGISTER", to="alice", extra=(srv, "Expires: 1800")))
 
-    call = "call-1@10.0.0.5"                                             # answered, talked, ended by the callee
+    call = "call-1@10.0.0.5"
     up(sip_msg("INVITE sip:bob@example.com SIP/2.0", call, "1 INVITE", tag=False, body=offer(A, 40000), extra=(ua,)), 1.0)
     down(sip_msg("SIP/2.0 100 Trying", call, "1 INVITE", tag=False))
     down(sip_msg("SIP/2.0 180 Ringing", call, "1 INVITE", extra=(srv,)), 0.5)
     down(sip_msg("SIP/2.0 200 OK", call, "1 INVITE", body=offer(B, 50000, "0 101"), extra=(srv,)), 2.0)
     up(sip_msg("ACK sip:bob@10.0.0.9 SIP/2.0", call, "1 ACK"))
-    said, heard = tone(440, 160 * 50), tone(880, 160 * 50)               # one second each way, 20 ms a packet
+    said, heard = tone(440, 160 * 50), tone(880, 160 * 50)
     start = clock[0]
     lost, late = {7, 8, 30}, 20
     for k in range(50):
         clock[0] = start + 0.02 * k
         if k not in lost and k != late:
             send(A, B, 40000, 50000, rtp(1000 + k, 5000 + 160 * k, 0x11112222, said[160 * k:160 * k + 160], mark=k == 0), 0.001)
-        if k == late + 2:                                                # one arrives two packets late
+        if k == late + 2:
             send(A, B, 40000, 50000, rtp(1000 + late, 5000 + 160 * late, 0x11112222, said[160 * late:160 * late + 160]), 0.001)
-        seq = 65530 + k                                                  # the other way the numbers wrap around
+        seq = 65530 + k
         send(B, A, 50000, 40000, rtp(seq, 900000 + 160 * k, 0x33334444, heard[160 * k:160 * k + 160], mark=k == 0), 0.002)
-        if k == 10:                                                      # ... and one is sent twice
+        if k == 10:
             send(B, A, 50000, 40000, rtp(seq, 900000 + 160 * k, 0x33334444, heard[160 * k:160 * k + 160]), 0.001)
-    send(B, A, 50001, 40001, bytes([0x80, 200, 0, 6]) + bytes(24), 0.001)  # RTCP next door is no audio
+    send(B, A, 50001, 40001, bytes([0x80, 200, 0, 6]) + bytes(24), 0.001)
     clock[0] = start + 1.0
     down(sip_msg("BYE sip:alice@10.0.0.5 SIP/2.0", call, "1 BYE", frm="bob", to="alice", extra=(srv,)), 0.2)
     up(sip_msg("SIP/2.0 200 OK", call, "1 BYE", frm="bob", to="alice"))
@@ -962,7 +967,7 @@ def sip_capture(path):
     down(sip_msg("SIP/2.0 487 Request Terminated", gone, "1 INVITE", to="dave"))
     up(sip_msg("ACK sip:dave@example.com SIP/2.0", gone, "1 ACK", to="dave"))
 
-    other = "call-4@10.0.0.5"                                            # A-law one way, then a codec that is not decoded
+    other = "call-4@10.0.0.5"
     up(sip_msg("INVITE sip:erin@example.com SIP/2.0", other, "1 INVITE", to="erin", tag=False, extra=(ua,),
                body=offer(A, 40006, "8 18", "a=rtpmap:18 G729/8000\r\n")), 1.0)
     down(sip_msg("SIP/2.0 200 OK", other, "1 INVITE", to="erin", body=offer(B, 50006, "18", "a=rtpmap:18 G729/8000\r\n")), 0.5)
@@ -1005,33 +1010,33 @@ def test_sip_calls_and_audio(tmp_path):
     assert lines[1].startswith("10.0.0.9:50000 PCMU 51 packets, ssrc 0x33334444, 0 lost, 1 repeated, 1.0 s")
     f = dict(calls[2]["fields"])
     assert f["cancelled"] == "+3.400 s" and f["ringing"] == "+0.400 s" and "answered" not in f
-    assert f["refused"] == "+3.420 s 487 Request Terminated"                        # what the cancel led to
+    assert f["refused"] == "+3.420 s 487 Request Terminated"
     assert dict(calls[1]["fields"])["refused"] == "+0.300 s 486 Busy Here"
 
     audio = by_kind(items, "audio")
     assert [(a["text"], a["info"], a["name"]) for a in audio] == [
         ("audio alice@example.com → bob@example.com", "WAV, caller left, callee right", "call-alice.wav"),
         ("audio alice@example.com → erin@example.com", "WAV, one side only", "call-alice.wav")]
-    assert "data" not in audio[0] and audio[0]["ref"] == flow                       # made when it is asked for
+    assert "data" not in audio[0] and audio[0]["ref"] == flow
     chans, rate, width, pcm = frames_of(extract.payload(s, reader, audio[0]))
-    lead = 16                                                                       # the answer started 2 ms after the caller
+    lead = 16
     assert (chans, rate, width) == (2, 8000, 2) and len(pcm) == 2 * (8000 + lead)
     left, right = pcm[0::2], pcm[1::2]
     for k in range(50):
-        want = (0,) * 160 if k in lost else tuple(ULAW[b] for b in said[160 * k:160 * k + 160])     # lost is silence, late is in place
+        want = (0,) * 160 if k in lost else tuple(ULAW[b] for b in said[160 * k:160 * k + 160])
         assert left[160 * k:160 * k + 160] == want, k
     assert right[:lead] == (0,) * lead and right[lead:] == tuple(ULAW[b] for b in heard)
     chans, rate, _, pcm = frames_of(extract.payload(s, reader, audio[1]))
-    assert chans == 1 and tuple(pcm) == tuple(ALAW[b] for b in alaw)               # the G.729 side is left out
+    assert chans == 1 and tuple(pcm) == tuple(ALAW[b] for b in alaw)
 
     assert [(i["text"], i["info"]) for i in by_kind(items, "sip")] == [
         ("REGISTER alice@example.com", "200 OK · Zoiper 5.6"), ("OPTIONS sip:example.com SIP/2.0", "200 OK")]
     reg = dict(by_kind(items, "sip")[0]["fields"])
     assert reg["expires"] == "1800" and reg["server"] == "Asterisk PBX 20" and reg["contact"] == "<sip:alice@10.0.0.5:5060>"
     creds = by_kind(items, "login")
-    assert [(c["text"], c["info"]) for c in creds] == [("alice / digest 6629fae49393a05397450978507c4ef1", "SIP REGISTER example.com")]
+    assert [(c["text"], c["info"]) for c in creds] == [("alice / digest response", "SIP REGISTER example.com")]
     assert ["nonce", "4f1c2a9d"] in creds[0]["fields"] and ["uri", "sip:example.com"] in creds[0]["fields"]
-    for i in range(s.n):                                                            # the audio flows themselves hold nothing
+    for i in range(s.n):
         assert not [x for x in extract.items(s, reader, i)[0] if x["kind"] == "note"]
 
 
@@ -1042,7 +1047,7 @@ def test_sip_over_tcp_and_in_pieces(tmp_path):
     c.c2s(sip_msg("INVITE sip:bob@example.com SIP/2.0", call, "1 INVITE", tag=False, body=offer(A, 41000)), order=[1, 0, 2])
     c.s2c(sip_msg("SIP/2.0 100 Trying", call, "1 INVITE", tag=False) + sip_msg("SIP/2.0 180 Ringing", call, "1 INVITE"))
     c.s2c(sip_msg("SIP/2.0 200 OK", call, "1 INVITE", body=offer(B, 51000, "0")))
-    c.c2s(sip_msg("ACK sip:bob@10.0.0.9 SIP/2.0", call, "1 ACK") + b"\r\n\r\n"         # a keep-alive in between
+    c.c2s(sip_msg("ACK sip:bob@10.0.0.9 SIP/2.0", call, "1 ACK") + b"\r\n\r\n"
           + sip_msg("BYE sip:bob@10.0.0.9 SIP/2.0", call, "2 BYE"))
     c.s2c(sip_msg("SIP/2.0 200 OK", call, "2 BYE"))
     c.close()
@@ -1055,8 +1060,6 @@ def test_sip_over_tcp_and_in_pieces(tmp_path):
     assert f["ended"].endswith("by the caller") and f["callee media"] == "audio 10.0.0.9:51000 PCMU"
     assert not by_kind(items, "audio") and not by_kind(items, "sip")
 
-
-# ---- the same captures, as tshark reads them ----------------------------------------------------------------------
 
 TSHARK = shutil.which("tshark") or "/Applications/Wireshark.app/Contents/MacOS/tshark"
 
@@ -1086,7 +1089,7 @@ def test_smb_files_are_the_ones_tshark_exports(tmp_path):
         same = 0
         for name, data in theirs.items():
             name = name.lstrip("\\")
-            if name.startswith("File_Id_") or name == "srvsvc":            # ids it could not name; a pipe, which is no file
+            if name.startswith("File_Id_") or name == "srvsvc":
                 continue
             assert mine[name] == data, name
             same += 1
@@ -1109,8 +1112,8 @@ def test_imap_messages_are_the_ones_tshark_exports(tmp_path):
             assert mine[subject] == data, subject
             same += 1
     assert same == 4
-    assert four.startswith(theirs["fourth.eml"]) and mine["fourth"] == four    # it has the header; the text was a second literal
-    assert theirs["fifth.eml"] == five[:4096] and mine["fifth"] == five        # it keeps the pieces of a partial fetch apart
+    assert four.startswith(theirs["fourth.eml"]) and mine["fourth"] == four
+    assert theirs["fifth.eml"] == five[:4096] and mine["fifth"] == five
 
 
 def test_calls_and_rtp_as_tshark_counts_them(tmp_path):
@@ -1142,7 +1145,7 @@ def test_cut_short_imap_and_sip(tmp_path):
     c = Conn(w, "10.0.0.7", "203.0.113.143", 40000, 143)
     c.s2c(b"* OK ready\r\n")
     c.c2s(b"a1 FETCH 1 BODY[]\r\n")
-    c.s2c((b"* 1 FETCH (BODY[] {%d}\r\n" % len(LETTER) + LETTER)[:1500])     # the capture ends inside the message
+    c.s2c((b"* 1 FETCH (BODY[] {%d}\r\n" % len(LETTER) + LETTER)[:1500])
     w.write(5000.0, eth(ipv4(ip4(A), ip4(B), 17, udp(5060, 5060, sip_msg(
         "INVITE sip:bob@example.com SIP/2.0", "lonely@10.0.0.5", "1 INVITE", tag=False, body=offer(A, 40000))))))
     w.close()
@@ -1163,10 +1166,10 @@ def test_audio_of_a_call_that_starts_a_new_stream(tmp_path):
                                                                         body=offer(A, 42000))))))
     w.write(t0 + 0.1, eth(ipv4(ip4(B), ip4(A), 17, udp(5060, 5060, sip_msg("SIP/2.0 200 OK", call, "1 INVITE", body=offer(B, 52000, "0"))))))
     one, two = tone(300, 800), tone(500, 800)
-    order = [1, 0, 2, 3, 4]                                              # the first packet sent arrives second
+    order = [1, 0, 2, 3, 4]
     for n, k in enumerate(order):
         w.write(t0 + 1.0 + 0.02 * n, eth(ipv4(ip4(A), ip4(B), 17, udp(42000, 52000, rtp(k, 7000 + 160 * k, 0xAAAA0001, one[160 * k:160 * k + 160])))))
-    for k in range(5):                                                   # half a second later: another source id, other numbers
+    for k in range(5):
         w.write(t0 + 1.5 + 0.02 * k, eth(ipv4(ip4(A), ip4(B), 17, udp(42000, 52000, rtp(900 + k, 160 * k, 0xAAAA0002, two[160 * k:160 * k + 160])))))
     w.close()
     s, reader = opened(tmp_path / "c.pcap", tmp_path)
@@ -1190,7 +1193,7 @@ def test_audio_is_found_behind_a_nat(tmp_path):
     said = tone(300, 480, ALAW)
     for k in range(3):
         w.write(t0 + 1.0 + 0.02 * k, eth(ipv4(ip4("198.51.100.7"), ip4(B), 17, udp(42000, 52000, rtp(k, 160 * k, 7, said[160 * k:160 * k + 160], pt=8)))))
-    w.write(t0 + 2.0, eth(ipv4(ip4("203.0.113.77"), ip4("203.0.113.78"), 17, udp(42000, 9, rtp(0, 0, 9, said[:160], pt=8)))))   # not it
+    w.write(t0 + 2.0, eth(ipv4(ip4("203.0.113.77"), ip4("203.0.113.78"), 17, udp(42000, 9, rtp(0, 0, 9, said[:160], pt=8)))))
     w.write(t0 + 2.0, eth(ipv4(ip4("203.0.113.79"), ip4("203.0.113.80"), 6, tcp(42000, 52000, 0x18, b"\x80\x08" + bytes(170)))))
     w.close()
     s, reader = opened(tmp_path / "c.pcap", tmp_path)
@@ -1208,7 +1211,7 @@ def test_fragmented_datagrams_are_put_together(tmp_path):
     import struct as st
     from tests.synth import ip6, ipv6
     a, b = ip4("10.0.0.5"), ip4("10.0.0.9")
-    first = b"".join(b"%04d " % i for i in range(700))                     # 3500 bytes: three fragments
+    first = b"".join(b"%04d " % i for i in range(700))
     second = b"<" + bytes(range(256)) * 9 + b">"
     answer = b"short answer"
 
@@ -1225,14 +1228,13 @@ def test_fragmented_datagrams_are_put_together(tmp_path):
     one = pieces(a, b, 40000, 9999, first, 7)
     two = pieces(a, b, 40000, 9999, second, 8)
     assert len(one) == 3 and len(two) == 2
-    for k, frame in enumerate(one):                                         # in order
+    for k, frame in enumerate(one):
         w.write(1.0 + k * 0.001, frame)
-    w.write(2.0, eth(ipv4(b, a, 17, udp(9999, 40000, answer))))            # not fragmented
-    w.write(3.0, two[1])                                                    # the last piece first
+    w.write(2.0, eth(ipv4(b, a, 17, udp(9999, 40000, answer))))
+    w.write(3.0, two[1])
     w.write(3.001, two[0])
     lost = pieces(a, b, 40000, 9999, b"never complete " * 200, 9)
-    w.write(4.0, lost[0])                                                   # its second piece is not in the capture
-    # the same over IPv6: a fragment header in front of each piece
+    w.write(4.0, lost[0])
     whole = udp(40001, 9999, first)
     c, d = ip6("fd00::5"), ip6("fd00::9")
     for k, off in enumerate(range(0, len(whole), 1448)):
@@ -1241,10 +1243,193 @@ def test_fragmented_datagrams_are_put_together(tmp_path):
         w.write(5.0 + k * 0.001, eth(ipv6(c, d, 44, head + whole[off:off + 1448]), ethertype=0x86DD))
     w.close()
     s, reader = opened(path, tmp_path)
-    assert s.n == 2 and sorted(s.pk) == [3, 7]                              # every fragment is in its stream
+    assert s.n == 2 and sorted(s.pk) == [3, 7]
     t = extract.read(s, reader, s.match("ip:10.0.0.5")[0])
     assert [(side, bytes(body)) for side, body in t.chunks] == [(0, first), (1, answer), (0, second)]
     assert t.bytes == len(first) + len(answer) + len(second)
     t6 = extract.read(s, reader, s.match("ip:fd00::5")[0])
     assert [(side, bytes(body)) for side, body in t6.chunks] == [(0, first)]
     assert len(s.match("is:frag")) == 2
+
+
+def test_pieces_far_apart_do_not_decide_what_is_allocated():
+    assert extract.assemble([(0, b"abc"), (1 << 44, b"far")]) == (b"abc", [], True)
+    assert extract.assemble([(10, b"abc")], 5) == (b"", [], True)
+    assert extract.assemble([(0, b"ab"), (6, b"cd")], 7) == (b"ab\x00\x00\x00\x00c", [(2, 6)], True)
+    assert extract.assemble([(2, b"cd"), (0, b"ab"), (3, b"DE")]) == (b"abcDE", [], False)
+    assert extract.covered([(0, b"abc"), (2, b"cde"), (1 << 44, b"far")]) == 8
+
+
+def test_smb_files_stay_within_the_cap_of_the_session(tmp_path):
+    cap = 1 << 20
+    w = CaptureWriter(str(tmp_path / "c.pcap"))
+    c = Conn(w, "10.0.0.5", "10.0.0.20", 40000, 445, mss=1400)
+    s = Smb(c).start()
+    t = s.tree(r"\\fs01\finance")
+    for k, far in enumerate((600 << 10, 600 << 10, 1 << 44)):
+        sparse = s.open(t, "sparse%d.bin" % k, 1 << 45)
+        s.read(t, sparse, far, BODY[:1000])
+        s.close(t, sparse)
+    c.close()
+    w.close()
+    session, reader = opened(tmp_path / "c.pcap", tmp_path)
+    files = by_kind(extract.items(session, reader, session.match("port:445")[0], cap)[0], "file")
+    assert [f["data"] for f in files] == [bytes(600 << 10) + BODY[:1000], b"", b""]
+    assert all(["bytes seen", "1000"] in f["fields"] and ["complete", "no"] in f["fields"] for f in files)
+
+
+def test_bodies_are_unpacked_within_the_cap_of_the_session(tmp_path):
+    cap = 1 << 20
+    packed = gzip.compress(bytes(600 << 10))
+    w = CaptureWriter(str(tmp_path / "c.pcap"))
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40000, 80)
+    for k in range(3):
+        c.c2s(b"GET /zeros%d HTTP/1.1\r\nHost: files.example\r\n\r\n" % k)
+        c.s2c(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\n\r\n" % len(packed) + packed)
+    c.close()
+    w.close()
+    session, reader = opened(tmp_path / "c.pcap", tmp_path)
+    files = by_kind(extract.items(session, reader, session.match("port:80")[0], cap)[0], "file")
+    assert [len(f["data"]) for f in files] == [600 << 10, cap - (600 << 10), len(packed)]
+    assert files[0]["data"] == bytes(600 << 10)
+
+
+HOSTILE = 1 << 20
+LONG_LINES = {
+    "ftp address": (extract._hostport, "227 Entering Passive Mode (" + "1" * HOSTILE + ")"),
+    "sip parameter": (extract._SIP_PARAM.findall, 'username="a", ' + "a" * HOSTILE),
+    "telnet options": (extract._telnet_text, b"\xff\xfa" * (HOSTILE >> 1)),
+    "telnet options, odd": (extract._telnet_text, b"\xff\xfa" * (HOSTILE >> 1) + b"\xff"),
+    "imap section": (extract._IMAP_SECTION.search, b"BODY[" * (HOSTILE // 5)),
+    "imap quoted": (extract._IMAP_WORD.findall, b'"\\' * (HOSTILE >> 1)),
+    "imap quoted, odd": (extract._IMAP_WORD.findall, b'"' + b'\\"' * (HOSTILE // 3) + b"\\"),
+    "imap literal": (extract._IMAP_LITERAL.search, b"{1" * (HOSTILE >> 1)),
+    "sip start": (extract._SIP_START.search, b"\r\nAAA x" * (HOSTILE // 7)),
+    "file name": (extract._FILENAME.search, "filename=;" * (HOSTILE // 10)),
+    "mail chunk": (extract._BDAT.match, b"BDAT 1 " + b" " * HOSTILE + b"x"),
+    "key type": (extract._SSH_KEY_TYPE.match, b"ssh-" + b"a" * HOSTILE),
+    "chunk size": (extract._CHUNK.match, b" " * HOSTILE),
+}
+
+
+@pytest.mark.parametrize("name", sorted(LONG_LINES))
+def test_a_megabyte_without_a_line_end_is_read_in_linear_time(name):
+    read, line = LONG_LINES[name]
+    began = time.time()
+    read(line)
+    assert time.time() - began < 2
+
+
+def test_what_the_slow_patterns_read_is_what_they_read_before():
+    assert extract._hostport("227 Entering Passive Mode (10,0,0,9,195,80).") == ("10.0.0.9", 50000)
+    assert extract._hostport("227 (1234,0,0,9,195,80)") is None and extract._hostport("227 (10,0,0,9,195,800)") is None
+    assert extract._SIP_PARAM.findall('username="bob", realm = "x y",algorithm=MD5, x-id=7') == [
+        ("username", "bob", ""), ("realm", "x y", ""), ("algorithm", "", "MD5"), ("id", "", "7")]
+    assert extract._telnet_text(b"\xff\xfb\x01lo\xff\xfa\x18\x00xterm\xff\xf0gin\xff\xfa: \xff\xfd\x03ok") == b"login: ok"
+    assert extract._IMAP_SECTION.search(b"BODY[HEADER.FIELDS (FROM)]<0> ").groups() == (b"HEADER.FIELDS (FROM)", b"0", None)
+    assert extract._IMAP_WORD.findall(b'a1 LOGIN "ax\\"el" pw "open') == [
+        (b"", b"a1"), (b"", b"LOGIN"), (b'ax\\"el', b""), (b"", b"pw"), (b"open", b"")]
+
+
+def test_long_hostile_lines_in_a_capture_do_not_hold_up_the_readers(tmp_path):
+    size = 150000
+    w = CaptureWriter(str(tmp_path / "c.pcap"))
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40000, 21, mss=1400)
+    c.s2c(b"220 files ready\r\n")
+    c.c2s(b"USER axel\r\n")
+    c.s2c(b"331 password\r\n")
+    c.c2s(b"PASV\r\n")
+    c.s2c(b"227 Entering Passive Mode (" + b"1" * size + b")\r\n")
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40001, 23, t=2000.0, mss=1400)
+    c.s2c(b"\xff\xfa" * (size >> 1) + b"login: ")
+    c.c2s(b"root\r\n")
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40002, 5060, t=3000.0, mss=1400)
+    c.c2s(b"REGISTER sip:example SIP/2.0\r\nCall-ID: x\r\nCSeq: 1 REGISTER\r\nAuthorization: Digest username=\"a\", "
+          + b"a" * size + b"\r\nContent-Length: 0\r\n\r\n")
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40003, 143, t=4000.0, mss=1400)
+    c.s2c(b"* OK ready\r\n")
+    c.c2s(b"a1 LOGIN " + b'"\\' * (size >> 1) + b"\r\na2 FETCH 1 (BODY[])\r\n")
+    c.s2c(b"* 1 FETCH (" + b"BODY[" * (size // 5) + b" {3}\r\nabc)\r\na2 OK\r\n")
+    w.close()
+    s, reader = opened(tmp_path / "c.pcap", tmp_path)
+    assert s.n == 4
+    began = time.time()
+    for flow in range(s.n):
+        extract.items(s, reader, flow)
+    assert time.time() - began < 10
+
+
+def test_dhcp_options_of_any_length(tmp_path):
+    options = b"\x35\x00" + b"\x32\x03\x0a\x01\x01" + b"\x36\x05\x0a\x01\x01\x01\x09" + b"\x0c\x03box" + b"\x06\x01\x08\xff"
+    message = bytes([1, 1, 6, 0]) + bytes(24) + bytes([2, 0, 0, 0, 0, 7]) + bytes(202) + b"\x63\x82\x53\x63" + options
+    w = CaptureWriter(str(tmp_path / "c.pcap"))
+    w.write(1.0, eth(ipv4(ip4("0.0.0.0"), ip4("255.255.255.255"), 17, udp(68, 67, message))))
+    w.close()
+    s, reader = opened(tmp_path / "c.pcap", tmp_path)
+    found = extract.items(s, reader, 0)[0]
+    assert [(i["kind"], i["text"]) for i in found] == [("dhcp", "BOOTP box")]
+    assert dict(found[0]["fields"])["server"] == "10.1.1.1" and "requested" not in dict(found[0]["fields"])
+
+
+def test_a_flow_the_scan_left_unnamed_is_read_by_how_it_begins():
+    ctx = types.SimpleNamespace(cport=40000, port=2121)
+    t = extract.Talk()
+    t.tcp = True
+    t.chunks = [[1, bytearray(b"220 files.example FTP server ready\r\n")], [0, bytearray(b"USER axel\r\n")]]
+    assert extract._begun(t, ctx) == "ftp"
+    t.chunks = [[0, bytearray(b"SSH-2.0-OpenSSH_9.6\r\n")], [1, bytearray(b"SSH-2.0-OpenSSH_9.6\r\n")]]
+    assert extract._begun(t, ctx) == "ssh"
+    t.chunks = [[0, bytearray(bytes(range(40)))], [1, bytearray(bytes(range(9, 60)))]]
+    assert extract._begun(t, ctx) == ""
+    t.tcp = False
+    t.chunks = [[0, bytearray(b"SSH-2.0-OpenSSH_9.6\r\n")]]
+    assert extract._begun(t, ctx) == ""
+
+
+def _blanked(s, multi):
+    return "".join(c if c.isprintable() or (multi and c == "\n") else " " for c in s).strip()
+
+
+class _NotWalked(str):
+    def __iter__(self):
+        raise AssertionError("printable text read a character at a time")
+
+
+def test_shown_text_is_the_same_and_printable_text_is_not_walked():
+    texts = ["", " ", "plain words", "  padded\t", "tab\there", "nul\x00inside", "two\r\nlines\r\n", "\n\nlead", "bare\rreturn",
+             "é ü ñ 漢字", "zero\u200bwidth", "bidi\u202eflip", "\x7f\x80\x9f", "a\nb\x01c\n\nd ", "\ufffd?", "x" * 5000,
+             ("line \x1b[0m\n" * 900), "\n".join(["ok"] * 30 + ["bad\x07"] + ["ok"] * 30)]
+    for s in texts:
+        for multi in (False, True):
+            for limit in (5, 60, 400, 4000):
+                tidy = _blanked(s.replace("\r\n", "\n") if multi else s, multi)
+                want = tidy if len(tidy) <= limit else tidy[:limit - 1] + "…"
+                assert extract.txt(s, limit, multi) == want, (s[:20], multi, limit)
+    assert extract.txt(b"caf\xc3\xa9 \xff\x00 end") == "café \ufffd  end" and extract.txt(bytearray(b" a\nb "), 9, True) == "a\nb"
+    assert extract.txt(_NotWalked("a long header value " * 40), 4000) == ("a long header value " * 40).strip()
+
+
+def _most(make):
+    """-> (what make gives, the most bytes that were held at once while it was made)"""
+    import tracemalloc
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        made = make()
+        return made, tracemalloc.get_traced_memory()[1] - before
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_large_stream_is_copied_once_for_its_body_and_once_when_joined(tmp_path):
+    body = os.urandom(2 << 20)
+    side = types.SimpleNamespace(data=bytearray(b"HTTP/1.1 200 OK\r\n\r\n" + body), hole=lambda p: 19 + len(body))
+    for low in ({"content-length": str(len(body))}, {}):
+        m = {"end": 19, "low": low}
+        end, most = _most(lambda: extract._http_body(side, m, False))
+        assert m["body"] == body and m["whole"] and end == len(side.data) and most < 1.5 * len(body)
+    t = extract.Talk()
+    t.chunks = [[k & 1, bytearray(body[k << 16:(k + 1) << 16])] for k in range(32)]
+    joined, most = _most(lambda: t.data)
+    assert joined == [b"".join(bytes(c) for s, c in t.chunks if s == who) for who in (0, 1)] and most < 1.5 * len(body)
+    assert type(joined[0]) is bytes and len(joined[0]) + len(joined[1]) == len(body)

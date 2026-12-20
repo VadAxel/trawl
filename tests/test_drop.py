@@ -63,13 +63,12 @@ def test_a_dropped_capture_is_opened(web):
     st = wait_ready(app, base)
     path = st["summary"]["file"]
     assert st["state"] == "ready" and not st["error"] and copies() == [path]
-    assert os.path.basename(path) == "my_capture_1_.pcap" and open(path, "rb").read() == one
+    assert os.path.basename(path) == "my_capture_1.pcap" and open(path, "rb").read() == one
     assert os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700 and os.stat(engine.CACHE).st_mode & 0o777 == 0o700
     flows = call(base, "flows", app.token, limit=5)[1]
     assert flows["total"] == st["summary"]["flows"] > 10
     assert call(base, "packets", app.token, flow=flows["rows"][0][0])[1]["total"] > 0
 
-    # a second one to compare with, then another first one: copies that are no longer shown are deleted
     assert drop(base, app.token, "two.pcap", two, slot=1)[0] == 200
     st = wait_ready(app, base)
     other = st["other"]["file"]
@@ -80,7 +79,6 @@ def test_a_dropped_capture_is_opened(web):
     assert os.path.basename(st["summary"]["file"]) == "again.pcap" and not os.path.exists(path)
     assert copies() == sorted([st["summary"]["file"], other])
     assert call(base, "close", app.token, post={})[0] == 200 and copies() == [st["summary"]["file"]]
-    # opening a file by path lets go of the dropped one too
     call(base, "open", app.token, post={"path": str(tmp / "one.pcap")})
     wait_ready(app, base)
     assert copies() == [] and os.path.isfile(str(tmp / "one.pcap"))
@@ -94,7 +92,7 @@ def test_names_cannot_leave_the_folder(web):
         path = st["summary"]["file"]
         root = os.path.join(os.path.realpath(engine.CACHE), engine.DROPS)
         assert os.path.dirname(os.path.dirname(os.path.realpath(path))) == root and "/" not in os.path.basename(path)
-    assert sorted(os.path.basename(p) for p in copies()) == ["capture.pcap"]          # the last one; the earlier are gone
+    assert sorted(os.path.basename(p) for p in copies()) == ["capture.pcap"]
     assert not os.path.exists(str(tmp / "evil.pcap")) and not os.path.exists(str(tmp.parent / "evil.pcap"))
 
 
@@ -105,19 +103,17 @@ def test_what_is_refused(web, monkeypatch):
     assert drop(base, app.token, "x.pcap", b"", length=False)[0] == 411
     assert drop(base, app.token, "x.pcap", b"")[0] == 400
     assert copies() == [] and call(base, "status", app.token)[1]["state"] == "idle"
-    assert call(base, "room", app.token, size=len(one)) == (200, {"ok": True})         # what the page asks first
+    assert call(base, "room", app.token, size=len(one)) == (200, {"ok": True})
     monkeypatch.setattr(server, "DROP_SPARE", 1 << 62)
     code, res = drop(base, app.token, "x.pcap", one)
     assert code == 400 and "disk space" in res["error"] and copies() == []
     assert call(base, "room", app.token, size=len(one))[0] == 400 and call(base, "room", None, size=1)[0] == 403
     monkeypatch.undo()
 
-    # something that is no capture: said so, and not kept
     assert drop(base, app.token, "notes.pcap", b"this is not a capture at all")[0] == 200
     st = wait_ready(app, base)
     assert st["state"] == "idle" and st["error"] and copies() == []
 
-    # a file that does not arrive whole
     port = int(base.rsplit(":", 1)[1])
     sock = socket.create_connection(("127.0.0.1", port))
     sock.sendall(b"POST /api/upload?name=cut.pcap HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Trawl: %s\r\nContent-Length: %d\r\n\r\n"
@@ -135,7 +131,7 @@ def test_what_is_refused(web, monkeypatch):
             break
         time.sleep(0.02)
     assert copies() == [] and call(base, "status", app.token)[1]["state"] == "idle"
-    assert call(base, "flows", app.token)[0] == 400                                    # still nothing open, still answering
+    assert call(base, "flows", app.token)[0] == 400
 
 
 def test_nothing_stays_behind(web):
@@ -144,10 +140,10 @@ def test_nothing_stays_behind(web):
     wait_ready(app, base)
     kept = copies()
     assert len(kept) == 1
-    app.close()                                                                         # the app ends
+    app.close()
     assert copies() == []
 
-    stale = engine.drop_path("old.pcap")                                               # left by a run that was killed
+    stale = engine.drop_path("old.pcap")
     fresh = engine.drop_path("new.pcap")
     for p in (stale, fresh):
         open(p, "wb").write(one)
@@ -157,17 +153,17 @@ def test_nothing_stays_behind(web):
     os.makedirs(other)
     engine.prune()
     assert copies() == [fresh] and os.path.isdir(other)
-    engine.forget(str(tmp / "one.pcap"))                                               # not a copy of ours: untouched
+    engine.forget(str(tmp / "one.pcap"))
     assert os.path.isfile(str(tmp / "one.pcap"))
     old_lens, new_lens, odd = (os.path.join(engine.CACHE, n) for n in ("lens-abc12345", "lens-xyz98765", "lens-mine_too"))
-    for folder in (old_lens, new_lens, odd):                                            # work folders of a killed lens pass
+    for folder in (old_lens, new_lens, odd):
         os.makedirs(folder)
         open(os.path.join(folder, "flags.u32"), "wb").close()
-    open(os.path.join(odd, "notes.txt"), "w").close()                                  # something else lives here: not ours
+    open(os.path.join(odd, "notes.txt"), "w").close()
     os.utime(old_lens, (long_ago, long_ago))
     engine.prune()
     assert not os.path.exists(old_lens) and os.path.isdir(new_lens) and os.path.isdir(odd) and copies() == [fresh]
     engine.clear()
-    assert not os.path.exists(fresh) and os.path.isdir(other)                          # only what the app made
+    assert not os.path.exists(fresh) and os.path.isdir(other)
     assert not os.path.exists(new_lens) and os.path.isfile(os.path.join(odd, "notes.txt"))
-    shutil.rmtree(odd)                                                                 # the cache folder is shared with later tests
+    shutil.rmtree(odd)

@@ -28,10 +28,6 @@ def ip6(s):
     return ipaddress.IPv6Address(s).packed
 
 
-# ---------------------------------------------------------------------------
-# frame builders
-# ---------------------------------------------------------------------------
-
 def eth(payload, ethertype=0x0800, src=mac(1), dst=mac(2), vlan=None):
     tags = b""
     for vid in (vlan or ()):
@@ -75,11 +71,11 @@ def dns_response(name, addrs, qid=0x1234, cname=None, rcode=0):
     q = dns_name(name) + struct.pack("!HH", 1, 1)
     answers = b""
     count = 0
-    owner = b"\xc0\x0c"                                    # pointer to the question name
+    owner = b"\xc0\x0c"
     if cname:
         target = dns_name(cname)
         answers += owner + struct.pack("!HHIH", 5, 1, 60, len(target)) + target
-        owner = struct.pack("!H", 0xC000 | (12 + len(q) + 12))   # pointer to the CNAME target
+        owner = struct.pack("!H", 0xC000 | (12 + len(q) + 12))
         count += 1
     for a in addrs:
         rtype = 1 if len(a) == 4 else 28
@@ -107,7 +103,6 @@ def _u16list(values, width=2):
     return (struct.pack("!H", len(body)) if width == 2 else bytes([len(body)])) + body
 
 
-# TCP SYN options: (window, option bytes)
 _SYN_WIN11 = (64240, bytes([2, 4, 5, 0xB4, 1, 3, 3, 8, 1, 1, 4, 2]))
 _SYN_LINUX = (64240, bytes([2, 4, 5, 0xB4, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7]))
 _SYN_MAC = (65535, bytes([2, 4, 5, 0xB4, 1, 3, 3, 6, 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 4, 2, 0, 0]))
@@ -223,10 +218,6 @@ def arp_request(src_ip, dst_ip, src=mac(1)):
                ethertype=0x0806, src=src, dst=b"\xff" * 6)
 
 
-# ---------------------------------------------------------------------------
-# tunnels: each takes what goes inside and returns what the outer IP header carries
-# ---------------------------------------------------------------------------
-
 def gre(payload, proto=0x0800, key=None, seq=None, csum=False):
     flags = (0x8000 if csum else 0) | (0x2000 if key is not None else 0) | (0x1000 if seq is not None else 0)
     out = struct.pack("!HH", flags, proto)
@@ -278,7 +269,7 @@ def gtpu(packet, teid, seq=None, ext=False, sport=2152, dport=2152):
         flags |= 0x02 | (0x04 if ext else 0)
         body = struct.pack("!HBB", seq or 0, 0, 0x85 if ext else 0)
         if ext:
-            body += b"\x01\x00\x09\x00"                   # one extension header, then none
+            body += b"\x01\x00\x09\x00"
     body += packet
     return udp(sport, dport, struct.pack("!BBHI", flags, 0xFF, len(body), teid) + body)
 
@@ -324,10 +315,6 @@ def capwap(frame):
     return udp(5247, 5247, bytes([0x00, 0x10, 0x00, 0x00, 0, 0, 0, 0]) + frame)
 
 
-# ---------------------------------------------------------------------------
-# SSH key exchange and QUIC Initial packets
-# ---------------------------------------------------------------------------
-
 def ssh_packet(payload):
     pad = 8 - (5 + len(payload)) % 8
     pad += 8 if pad < 4 else 0
@@ -354,7 +341,7 @@ def quic_client_hello(sni, alpn=(b"h3",), grease=False, key_share=32, pad=0, cip
     exts += _ext(45, b"\x01\x01")
     share = struct.pack("!HH", 0x001D, key_share) + bytes(i * 7 & 255 for i in range(key_share))
     exts += _ext(51, struct.pack("!H", len(share)) + share)
-    exts += _ext(57, b"\x01\x02\x67\x10\x04\x04\x80\x10\x00\x00\x0f\x00")      # QUIC transport parameters
+    exts += _ext(57, b"\x01\x02\x67\x10\x04\x04\x80\x10\x00\x00\x0f\x00")
     if pad:
         exts += _ext(21, bytes(pad))
     body = b"\x03\x03" + bytes(range(32)) + b"\x00" + _u16list(([0x0A0A] if grease else []) + list(ciphers)) + b"\x01\x00" \
@@ -403,7 +390,7 @@ def quic_handshake(sni, version=1, dcid=bytes(range(1, 9)), scid=b"\xc1" * 5, pi
 
     k = quic.keys(version, dcid)
     initials(k, b"", 0)
-    if retry:                                                # (its integrity tag is not a real one)
+    if retry:
         again = b"\xd7" * 8
         kind = k.kinds[quic.RETRY]
         out.append((False, bytes((0xC0 | kind << 4 | 0x0F,)) + version.to_bytes(4, "big") + bytes((len(scid),)) + scid
@@ -413,17 +400,13 @@ def quic_handshake(sni, version=1, dcid=bytes(range(1, 9)), scid=b"\xc1" * 5, pi
     if server:
         frames = b"\x02\x00\x00\x00\x00" + quic_crypto(quic_server_hello())
         first = quic.seal_initial(k, frames, dcid=scid, scid=b"\x5e" * 8, server=True, size=0)
-        kind = k.kinds[quic.HANDSHAKE]                       # coalesced with it: a Handshake packet nobody can read
+        kind = k.kinds[quic.HANDSHAKE]
         rest = bytes((0xC0 | kind << 4,)) + version.to_bytes(4, "big") + bytes((len(scid),)) + scid + b"\x08" + b"\x5e" * 8 \
             + b"\x40\x64" + bytes(i * 13 & 255 for i in range(100))
         out.append((False, first + rest))
-        out.append((True, b"\x40" + b"\x5e" * 8 + bytes(i * 5 & 255 for i in range(40))))    # short header: 1-RTT
+        out.append((True, b"\x40" + b"\x5e" * 8 + bytes(i * 5 & 255 for i in range(40))))
     return out
 
-
-# ---------------------------------------------------------------------------
-# writers
-# ---------------------------------------------------------------------------
 
 class CaptureWriter:
     """Writes pcap or pcapng and counts what it wrote.
@@ -522,10 +505,6 @@ class CaptureWriter:
             self._raw.close()
 
 
-# ---------------------------------------------------------------------------
-# a realistic-ish office network
-# ---------------------------------------------------------------------------
-
 SITES = [
     "www.google.com", "mail.google.com", "www.youtube.com", "github.com", "api.github.com",
     "www.wikipedia.org", "outlook.office365.com", "teams.microsoft.com", "slack.com",
@@ -536,7 +515,6 @@ SITES = [
     "www.cloudflare.com", "discord.com", "www.twitch.tv",
 ]
 
-# public address blocks, one per site, spread over several countries
 _BLOCKS = ["142.250.74.", "172.217.21.", "140.82.121.", "185.199.108.", "91.198.174.", "52.96.165.",
            "52.113.194.", "3.65.102.", "104.16.85.", "151.101.1.", "52.216.8.", "54.74.73.",
            "13.107.4.", "17.253.144.", "17.248.145.", "170.114.52.", "162.125.64.", "198.252.206.",
@@ -589,11 +567,11 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
         tcp4(ts + 0.011, client, server, sp, dport, 0x10, vlan=vlan)
         seq = 1
         for i, part in enumerate(first_payload if isinstance(first_payload, tuple) else (first_payload,)):
-            if part:                                         # a tuple is a request split over segments
+            if part:
                 tcp4(ts + 0.012 + i * 0.0005, client, server, sp, dport, 0x18, part, vlan=vlan, seq=seq)
                 seq += len(part)
         seq = 1
-        for i in range(0, len(reply or b""), 1000):          # the server's first flight, 1000 bytes a segment
+        for i in range(0, len(reply or b""), 1000):
             tcp4(ts + 0.02 + i * 1e-6, server, client, dport, sp, 0x18, reply[i:i + 1000], vlan=vlan, seq=seq)
             seq += len(reply[i:i + 1000])
         body = bytes(down_size)
@@ -614,7 +592,6 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
         return used + 2
 
     if extras:
-        # ---- name announcements, ARP, ping, NTP ------------------------------
         for i, h in enumerate(hosts[:12]):
             name = "%s-%d.local" % (rnd.choice(("macbook", "thinkpad", "iphone", "printer", "nas")), i)
             frame = eth(ipv4(h, ip4("224.0.0.251"), 17, udp(5353, 5353, mdns_announce(name, h))))
@@ -628,7 +605,6 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
             udp4(t + 0.3 + i * 0.05, h, ip4("17.253.14.125"), 123, 123, bytes(48))
             udp4(t + 0.32 + i * 0.05, ip4("17.253.14.125"), h, 123, 123, bytes(48))
 
-        # ---- IPv6, VLAN, IP options, fragments ---------------------------------
         a6, b6 = ip6("2001:db8:1::10"), ip6("2606:4700::6810:84e5")
         hello = tls_client_hello("ipv6.cloudflare.com")
         for i, (src, dst, sp, dp, fl, pl) in enumerate([
@@ -636,45 +612,43 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
                 (a6, b6, 50000, 443, 0x18, hello)] + [(b6, a6, 443, 50000, 0x10, bytes(1200))] * 40):
             w.write_ip(t + 0.5 + i * 0.001, eth(ipv6(src, dst, 6, tcp(sp, dp, fl, pl)), ethertype=0x86DD),
                        (6, src, sp, dst, dp))
-        frag_hdr = struct.pack("!BBHI", 17, 0, 0, 99)                      # first fragment, offset 0
+        frag_hdr = struct.pack("!BBHI", 17, 0, 0, 99)
         w.write_ip(t + 0.6, eth(ipv6(a6, b6, 44, udp(4000, 4001, bytes(64)), ext=frag_hdr), ethertype=0x86DD),
                    (17, a6, 4000, b6, 4001))
-        frag_hdr = struct.pack("!BBHI", 17, 0, 185 << 3, 99)               # later fragment: no ports
+        frag_hdr = struct.pack("!BBHI", 17, 0, 185 << 3, 99)
         w.write_ip(t + 0.601, eth(ipv6(a6, b6, 44, bytes(80), ext=frag_hdr), ethertype=0x86DD), (17, a6, 0, b6, 0))
-        hop = struct.pack("!BB6x", 58, 0)                                  # hop-by-hop then ICMPv6
+        hop = struct.pack("!BB6x", 58, 0)
         w.write_ip(t + 0.61, eth(ipv6(a6, ip6("ff02::16"), 0, b"\x8f\x00" + bytes(26), ext=hop), ethertype=0x86DD),
                    (58, a6, 0, ip6("ff02::16"), 0))
         vsrv = ip4("10.20.0.5")
         session(t + 0.7, hosts[1], vsrv, 8443, 30, tls_client_hello("intranet.corp.example"), vlan=(100,),
                 reply=tls_server_flight(False, 0xC02F, b"h2", certificate("intranet.corp.example", self_signed=True)))
         session(t + 0.8, hosts[2], vsrv, 8443, 12, tls_client_hello("wiki.corp.example"), vlan=(200, 100))
-        opt = b"\x94\x04\x00\x00"                                          # router alert option
+        opt = b"\x94\x04\x00\x00"
         w.write_ip(t + 0.9, eth(ipv4(hosts[3], ip4("224.0.0.22"), 2, bytes(8), options=opt)),
                    (2, hosts[3], 0, ip4("224.0.0.22"), 0))
         w.write_ip(t + 0.91, eth(ipv4(hosts[3], servers[SITES[0]][0], 6, tcp(41000, 443, 0x18, bytes(100)), options=opt)),
                    (6, hosts[3], 41000, servers[SITES[0]][0], 443))
         big = udp(5000, 5001, bytes(2000))
         w.write_ip(t + 0.92, eth(ipv4(hosts[4], gw, 17, big[:1480], frag=0x2000, ident=7)), (17, hosts[4], 5000, gw, 5001))
-        w.write_ip(t + 0.921, eth(ipv4(hosts[4], gw, 17, big[1480:], frag=185, ident=7)), (17, hosts[4], 5000, gw, 5001))   # with its first fragment
+        w.write_ip(t + 0.921, eth(ipv4(hosts[4], gw, 17, big[1480:], frag=185, ident=7)), (17, hosts[4], 5000, gw, 5001))
 
-        # ---- things an analyst should notice ---------------------------------
         scanner = ip4("45.155.205.233")
         victim = hosts[5]
-        for i in range(scan_ports):                                        # vertical port scan
+        for i in range(scan_ports):
             port = 1 + i
             tcp4(t + 2 + i * 0.002, scanner, victim, 54321, port, 0x02)
             if i % 3 == 0:
                 tcp4(t + 2 + i * 0.002 + 0.0005, victim, scanner, port, 54321, 0x14)
         worm = hosts[6]
-        for i in range(sweep_hosts):                                       # horizontal sweep on 445
+        for i in range(sweep_hosts):
             tcp4(t + 4 + i * 0.01, worm, ip4("192.168.1.%d" % (100 + i % 150)), 49000 + i, 445, 0x02)
-        session(t + 5, hosts[7], ip4("192.168.1.250"), 23, 40, b"login: admin\r\n", down_size=80)   # telnet
+        session(t + 5, hosts[7], ip4("192.168.1.250"), 23, 40, b"login: admin\r\n", down_size=80)
         session(t + 5.5, hosts[8], ip4("192.168.1.251"), 21, 20, b"USER anonymous\r\n", down_size=120)
         session(t + 6, hosts[9], ip4("93.184.216.34"), 80, 60, http_request("example.com"))
         session(t + 6.2, hosts[9], ip4("93.184.216.34"), 80, 8, (
             "POST /login HTTP/1.1\r\nHost: example.com:80\r\nUser-Agent: synth\r\nAccept-Language: sv-SE,sv;q=0.9\r\n"
             "Cookie: sid=abc; theme=dark\r\nReferer: http://example.com/\r\nContent-Length: 0\r\n\r\n").encode())
-        # SSH: banners, then an interactive session
         srv, sp = ip4("192.168.1.252"), 50222
         tcp4(t + 6.5, hosts[3], srv, sp, 22, 0x02, syn=_SYN_MAC)
         tcp4(t + 6.501, srv, hosts[3], 22, sp, 0x12, syn=_SYN_LINUX)
@@ -685,14 +659,12 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
             tcp4(t + 6.6 + i * 0.05, hosts[3], srv, sp, 22, 0x18, bytes(36 if i % 4 else 52))
             tcp4(t + 6.61 + i * 0.05, srv, hosts[3], 22, sp, 0x18, bytes(36 if i % 3 else 84))
             tcp4(t + 6.62 + i * 0.05, hosts[3], srv, sp, 22, 0x10)
-        # a beacon: the same tiny connection every 60 s, from a client with its own TLS stack
         profile_of[hosts[4]] = PROFILES[4]
         for i in range(14):
             session(t + 20 + i * 60 + rnd.uniform(-0.8, 0.8), hosts[4], ip4("203.0.113.77"), 443, 2,
                     tls_client_hello("", profile=PROFILES[4]), down_size=120,
                     reply=tls_server_flight(False, 0x0035, None, certificate("localhost", self_signed=True)))
         profile_of[hosts[4]] = PROFILES[0]
-        # a long, thin session: a keep-alive every 30 s for half an hour
         for i in range(60):
             tcp4(t + 30 + i * 30, hosts[2], ip4("198.51.100.23"), 51000, 4444, 0x18, bytes(24))
             tcp4(t + 30.05 + i * 30, ip4("198.51.100.23"), hosts[2], 4444, 51000, 0x10)
@@ -700,13 +672,11 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
             session(t + 7 + i * 0.3, hosts[(10 + i) % len(hosts)], ip4(bad), 443, 25 + 30 * i,
                     tls_client_hello("cdn-%d.suspicious.example" % i, profile=PROFILES[3]),
                     reply=tls_server_flight(False, 0xC030, None, certificate("cdn-%d.suspicious.example" % i)))
-        # ClientHello split over two segments with the SNI in the second one
         hello = tls_client_hello("split.hello.example", pad=1500, profile=PROFILES[0])
         session(t + 8, hosts[0], ip4("104.16.99.52"), 443, 20, (hello[:1400], hello[1400:]))
         udp4(t + 8.5, hosts[1], gw, 40001, 53, dns_query("no-such-host.invalid", 9))
         udp4(t + 8.51, gw, hosts[1], 53, 40001, dns_response("no-such-host.invalid", [], 9, rcode=3))
 
-    # ---- long tail: many remote hosts with a little traffic each ------------
     for i, far in enumerate(tail):
         client = hosts[i % len(hosts)]
         sp = 30000 + i % 30000
@@ -715,7 +685,6 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
         tcp4(t + 9 + i * 0.001 + 0.0005, client, far, sp, 443, 0x10)
         tcp4(t + 9 + i * 0.001 + 0.0006, far, client, 443, sp, 0x18, bytes(rnd.randrange(100, 1400)))
 
-    # ---- everyday browsing fills the rest of the packet budget -------------
     t += 10
     weights = [1.0 / (i + 1) ** 0.9 for i in range(len(SITES))]
     client_weights = [1.0 / (i + 1) ** 0.6 for i in range(len(hosts))]
@@ -725,7 +694,7 @@ def office_capture(path, packets=20000, seed=7, fmt="pcap", clients=24, bad_ips=
         addrs = servers[site]
         lookup(t, client, site, addrs)
         n = min(int(rnd.paretovariate(1.1) * 12), max(10, budget // 40), 60000)
-        if rnd.random() < 0.12:                                           # QUIC-like UDP 443
+        if rnd.random() < 0.12:
             sp = rnd.randrange(20000, 65000)
             server = rnd.choice(addrs)
             for i in range(n):

@@ -16,14 +16,14 @@ def test_ja3_vectors():
 
 
 def test_ja4_documented_example():
-    hello = synth.tls_client_hello("example.com", profile=synth.PROFILES[0])       # the doc's cipher/extension lists
+    hello = synth.tls_client_hello("example.com", profile=synth.PROFILES[0])
     body = hello[9:]
     r = fp.client_hello(body)
     assert r["ja4"] == "t13d1516h2_8daaf6152771_e5627efa2ab1"
     assert r["ja4_raw"].split("_")[1] == "002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9"
     assert r["ja4_raw"].endswith("_0403,0804,0401,0503,0805,0501,0806,0601")
     assert r["sni"] == "example.com"
-    assert r["ja3_raw"].startswith("771,4865-4866-4867-")                         # GREASE left out
+    assert r["ja3_raw"].startswith("771,4865-4866-4867-")
     assert fp.sha12("0005,000a,000b,000d,0012,0015,0017,001b,0023,002b,002d,0033,4469,ff01") == "6d807ffa2a79"
 
 
@@ -68,7 +68,7 @@ def test_ja4x_is_three_hashes_over_oids():
     a = fp.ja4x(synth.certificate("a.example"))
     b = fp.ja4x(synth.certificate("another-name.example"))
     c = fp.ja4x(synth.certificate("a.example", self_signed=True))
-    assert a == b and a != c                                   # names do not matter, structure does
+    assert a == b and a != c
     assert fp.ja4x(b"\x30\x03\x02\x01\x01") == "" and fp.ja4x(b"") == ""
     issuer, subject, exts = c.split("_")
     assert issuer == subject == fp.sha12("550406,55040a,550403") and exts == fp.sha12("551d13")
@@ -80,3 +80,44 @@ def test_truncated_hellos_do_not_crash():
         fp.client_hello(body[:n])
         fp.server_hello(body[:n])
         fp.ja4x(body[:n])
+
+
+def test_ja4t_end_of_option_list():
+    """FoxIO's JA4T article lists the closing kind 0 and its padding; tshark's tcp.option_kind gives the same list."""
+    def syn(options):
+        return struct.pack("!HHIIBBHHH", 50000, 443, 1, 0, (5 + len(options) // 4) << 4, 0x02, 65535, 0, 0) + options
+
+    mac = syn(bytes([2, 4, 0x3F, 0xD8, 1, 3, 3, 6, 1, 1, 8, 10, 1, 2, 3, 4, 0, 0, 0, 0, 4, 2, 0, 0]))
+    assert fp.ja4t(mac, 0, len(mac)) == "65535_2-1-3-1-1-8-4-0-0_16344_6"
+    for tail, kinds in (([0, 0, 0, 0], "2-0-0-0-0"), ([0, 1, 1, 1], "2-0"), ([0, 3, 3, 7], "2-0"), ([0, 0, 0, 9], "2-0-0-0")):
+        seg = syn(bytes([2, 4, 5, 0xB4] + tail))
+        assert fp.ja4t(seg, 0, len(seg)) == "65535_%s_1460_00" % kinds
+    scale0 = syn(bytes([2, 4, 5, 0xB4, 1, 3, 3, 0]))
+    assert fp.ja4t(scale0, 0, len(scale0)) == "65535_2-1-3_1460_00"
+
+
+def test_ja4h_language_stops_at_a_semicolon():
+    """As the Wireshark plugin does."""
+    r = fp.http_request(b"GET / HTTP/1.1\r\nHost: a.example\r\nAccept-Language: fr;q=0.9,en;q=0.8")
+    assert r["ja4h"].startswith("ge11nn02fr00_")
+    r = fp.http_request(b"GET / HTTP/1.1\r\nHost: a.example\r\nAccept-Language: pt-BR;q=1")
+    assert r["ja4h"].startswith("ge11nn02ptbr_")
+
+
+def test_http_request_lines_end_in_lf_or_cr_lf():
+    crlf = fp.http_request(b"GET / HTTP/1.1\r\nHost: a.example\r\nCookie: b=2; a=1\r\nAccept: */*")
+    assert fp.http_request(b"GET / HTTP/1.1\nHost: a.example\nCookie: b=2; a=1\nAccept: */*") == crlf
+    assert crlf["host"] == "a.example" and crlf["ja4h_raw"] == "ge11cn020000_Host,Accept_a,b_a=1,b=2"
+
+
+def test_server_hello_of_tls13_drafts_before_22():
+    exts = ext(40, bytes(36))
+    body = b"\x7f\x12" + bytes(32) + bytes.fromhex("1301") + struct.pack("!H", len(exts)) + exts
+    r = fp.server_hello(body)
+    assert r["ja3s_raw"] == "32530,4865,40" and r["ja4s"].startswith("t000100_1301_") and r["version"] == 0x7F12
+    final = b"\x03\x03" + bytes(32) + b"\x00" + bytes.fromhex("1301") + b"\x00"
+    exts = ext(0x2B, bytes.fromhex("7f17")) + ext(0x33, bytes(36))
+    r = fp.server_hello(final + struct.pack("!H", len(exts)) + exts)
+    assert r["ja3s_raw"] == "771,4865,43-51" and r["version"] == 0x7F17
+    for n in range(len(body)):
+        fp.server_hello(body[:n])

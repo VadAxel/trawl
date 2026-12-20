@@ -20,17 +20,14 @@ import hashlib
 import hmac
 
 INITIAL, ZERO_RTT, HANDSHAKE, RETRY = range(4)
-HELLO_CAP = 8192               # bytes of a hello that are put together
-FAILS = 8                      # packets of a flow that may fail to open before it is left alone
-# version -> (salt, label prefix, the two type bits of Initial, 0-RTT, Handshake, Retry)
+HELLO_CAP = 8192
+FAILS = 8
 VERSIONS = {
     0x00000001: (bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a"), b"quic ", (0, 1, 2, 3)),
     0x6B3343CF: (bytes.fromhex("0dede3def700a6db819381be6e269dcbf9bd2ed9"), b"quicv2 ", (1, 2, 3, 0)),
     0xFF00001D: (bytes.fromhex("afbfec289993d24c9e9786f19c6111e04390a899"), b"quic ", (0, 1, 2, 3)),
 }
 
-
-# ---- AES-128, many blocks at once -------------------------------------------------------------------
 
 def _tables():
     """S-box and the doubling / tripling tables of AES, worked out rather than typed in."""
@@ -39,7 +36,7 @@ def _tables():
     for i in range(255):
         exp[i] = exp[i + 255] = v
         log[v] = i
-        v ^= ((v << 1) ^ (0x1B if v & 0x80 else 0)) & 0xFF      # times 3, a generator
+        v ^= ((v << 1) ^ (0x1B if v & 0x80 else 0)) & 0xFF
     sbox = bytearray(256)
     for x in range(256):
         inv = exp[255 - log[x]] if x else 0
@@ -93,10 +90,9 @@ def encrypt(rk, data):
     v = frm(data, "big") ^ frm(rk[0] * n, "big")
     for rnd in range(1, 11):
         v = frm(v.to_bytes(size, "big").translate(SBOX), "big")
-        # rows turn left by 0, 1, 2 and 3 places
         v = (v & rows[0][0]) | ((v << 32) & rows[1][0]) | ((v >> 96) & rows[1][1]) | ((v << 64) & rows[2][0]) \
             | ((v >> 64) & rows[2][1]) | ((v << 96) & rows[3][0]) | ((v >> 32) & rows[3][1])
-        if rnd < 10:                                         # columns: 2a + 3b + c + d, each byte from its place
+        if rnd < 10:
             b = v.to_bytes(size, "big")
             x3 = frm(b.translate(_MUL3), "big")
             v = frm(b.translate(_MUL2), "big") ^ ((x3 << 8) & turn[1][0]) ^ ((x3 >> 24) & turn[1][1]) \
@@ -104,10 +100,6 @@ def encrypt(rk, data):
         v ^= frm(rk[rnd] * n, "big")
     return v.to_bytes(size, "big")
 
-
-# ---- GCM -----------------------------------------------------------------------------------------------
-# A field element is kept with every bit in a byte of its own ("spread"), so that an ordinary
-# multiplication of big numbers multiplies polynomials: no byte overflows, and the lowest bit of each is the sum.
 
 _SPREAD = bytes.maketrans(b"01", b"\x00\x01")
 _BITS = bytes.maketrans(b"\x00\x01", b"01")
@@ -130,7 +122,7 @@ def ghash(h, aad, text):
     y = 0
     for i in range(0, len(lanes), 128):
         t = (((y + frm(lanes[i:i + 128], "big")) & _ONES128) * hs) & _ONES
-        for _ in range(2):                                   # x^128 = x^7 + x^2 + x + 1, twice to be done
+        for _ in range(2):
             low = t & _LOW
             t = (t ^ low) + (low << 1024) + (low << 1016) + (low << 1008) + (low << 968)
         y = t >> 1016
@@ -176,8 +168,6 @@ def unseal(side, nonce, aad, sealed):
     return plain if hmac.compare_digest(want.to_bytes(16, "big"), tag) else None
 
 
-# ---- keys ---------------------------------------------------------------------------------------------------
-
 def _expand(secret, label, size):
     """HKDF-Expand-Label of TLS 1.3 with SHA-256, for at most one block of output."""
     label = b"tls13 " + label
@@ -212,8 +202,6 @@ class Keys:
 def keys(version, dcid):
     return Keys(version, dcid) if version in VERSIONS else None
 
-
-# ---- packets ----------------------------------------------------------------------------------------------------
 
 def varint(b, p, n):
     """Variable-length integer at p -> (value, position after it); (0, -1) if it does not fit before n."""
@@ -294,7 +282,7 @@ def seal_initial(k, frames, dcid=None, scid=b"", server=False, pn=0, pn_size=4, 
     aad = head + ((len(frames) + pn_size + 16) | 0x4000).to_bytes(2, "big") + number
     packet = bytearray(aad + seal(side, (side.iv ^ pn).to_bytes(12, "big"), aad, frames))
     pn_at = len(aad) - pn_size
-    mask = encrypt(side.hp, bytes(packet[pn_at + 4:pn_at + 20]))            # header protection comes last
+    mask = encrypt(side.hp, bytes(packet[pn_at + 4:pn_at + 20]))
     packet[0] ^= mask[0] & 0x0F
     for i in range(pn_size):
         packet[pn_at + i] ^= mask[1 + i]
@@ -307,11 +295,11 @@ def crypto(frames):
     p, n = 0, len(frames)
     while p < n:
         kind = frames[p]
-        if kind == 0:                                        # PADDING, usually a lot of it
+        if kind == 0:
             p = n - len(frames[p:].lstrip(b"\x00"))
-        elif kind == 1:                                      # PING
+        elif kind == 1:
             p += 1
-        elif kind == 2 or kind == 3:                         # ACK: largest, delay, count, first range, ranges
+        elif kind == 2 or kind == 3:
             p += 1
             count = 0
             for i in range(4):
@@ -347,7 +335,7 @@ class Hello:
     """
 
     def __init__(self):
-        self.side = -1                 # the direction the client sends in, once one of its packets opened
+        self.side = -1
         self.keys = None
         self.fails = 0
         self.buf = [None, None]
@@ -368,8 +356,6 @@ class Hello:
                 break
             k = self.keys
             if self.side < 0 or self.side == d:
-                # The client's.  Its keys come from the destination id of its first Initial and stay, also when
-                # it goes on with an id the server chose; a new attempt after a Retry has new ones.
                 got = None
                 if k is not None and k.version == version:
                     got = open_initial(data, start, pn_at, end, k.client)
@@ -383,7 +369,7 @@ class Hello:
                     if got is None:
                         self.fails += 1
                         continue
-                    self.side, self.keys = d, k              # the first, or a new attempt: start over
+                    self.side, self.keys = d, k
                     self.buf, self.have, self.fill, self.read = [None, None], [None, None], [0, 0], [False, False]
                 who = 0
             else:
@@ -413,11 +399,11 @@ class Hello:
             if fill < 4:
                 continue
             need = 4 + int.from_bytes(buf[1:4], "big")
-            if buf[0] != 1 + who or need > HELLO_CAP:        # not a hello, or one too long to put together
+            if buf[0] != 1 + who or need > HELLO_CAP:
                 self.read[who] = True
             elif fill >= need:
                 self.read[who] = True
                 out.append((who, bytes(buf[4:need])))
             if self.read[who]:
-                self.buf[who] = self.have[who] = None        # nothing more is kept of it
+                self.buf[who] = self.have[who] = None
         return out

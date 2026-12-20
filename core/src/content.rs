@@ -13,28 +13,26 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 const MAX_FRAME: usize = 1 << 18;
 pub const MAX_HITS: usize = 2_000_000;
 const MAX_PATTERN: usize = 256;
-const SEAMS: usize = 1 << 18; // flow directions whose last payload is remembered; then start over
-const DISTINCT: usize = 1 << 20; // keys per kind
+const SEAMS: usize = 1 << 18;
+const DISTINCT: usize = 1 << 20;
 const KINDS: [&str; 5] = ["payload", "prefix", "head", "string", "shape"];
 const DIGEST_VERSION: u32 = 2;
-const SIMS: usize = 1 << 17; // flows whose beginnings are being gathered; then the older half is closed as it is
-const SIM_WINDOW: usize = 128; // bytes of each direction that count for the similarity signature (simsig.py)
+const SIMS: usize = 1 << 17;
+const SIM_WINDOW: usize = 128;
 const SIM_BINS: usize = 32;
-const SIM_LEAST: usize = 32; // pieces below which there is no signature
-const WINDOW: usize = 1 << 23; // bytes of the capture worked on at a time: what the threads read is still in the cache
-const SHARE: usize = 64; // packets handed to a thread at a time, at least
+const SIM_LEAST: usize = 32;
+const WINDOW: usize = 1 << 23;
+const SHARE: usize = 64;
 
 fn bad(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text.to_string())
 }
-
-// ---- meta.json -------------------------------------------------------------------------------
 
 enum Json {
     Null,
@@ -100,7 +98,7 @@ impl JsonText<'_> {
     }
 
     fn string(&mut self) -> Option<String> {
-        self.p += 1; // the opening quote
+        self.p += 1;
         let mut out: Vec<u8> = Vec::new();
         loop {
             let c = *self.b.get(self.p)?;
@@ -191,7 +189,8 @@ impl JsonText<'_> {
             }
             _ => {
                 let start = self.p;
-                while self.p < self.b.len() && matches!(self.b[self.p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                while self.p < self.b.len() && matches!(self.b[self.p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                {
                     self.p += 1;
                 }
                 std::str::from_utf8(&self.b[start..self.p]).ok()?.parse::<f64>().ok().map(Json::Num)
@@ -218,7 +217,8 @@ fn read_meta(folder: &Path) -> io::Result<Meta> {
     let missing = || bad("bad meta.json");
     let pcapng = json.get("format").and_then(Json::text).ok_or_else(missing)? == "pcapng";
     let flows = json.get("flows").and_then(Json::num).ok_or_else(missing)? as usize;
-    let mut meta = Meta { pcapng, le: true, hdr: 16, lt0: 0, sec_off: Vec::new(), sec_le: Vec::new(), sec_if: Vec::new(), flows };
+    let mut meta =
+        Meta { pcapng, le: true, hdr: 16, lt0: 0, sec_off: Vec::new(), sec_le: Vec::new(), sec_if: Vec::new(), flows };
     if pcapng {
         for s in json.get("sections").and_then(Json::items).ok_or_else(missing)? {
             meta.sec_off.push(s.at(0).and_then(Json::num).ok_or_else(missing)? as u64);
@@ -238,8 +238,6 @@ fn read_meta(folder: &Path) -> io::Result<Meta> {
     Ok(meta)
 }
 
-// ---- the capture, a window at a time -----------------------------------------------------------
-
 /// One indexed packet: where its captured bytes lie in the window.
 #[derive(Clone, Copy)]
 struct Desc {
@@ -255,13 +253,13 @@ struct Frames {
     f: File,
     size: u64,
     buf: Vec<u8>,
-    base: u64, // file offset of buf[0]
+    base: u64,
     len: usize,
     offs: BufReader<File>,
     flows: BufReader<File>,
     total: u64,
     n: u64,
-    next: Option<(u64, u32)>, // a packet read from the index, not yet put in a window
+    next: Option<(u64, u32)>,
     descs: Vec<Desc>,
     meta: Meta,
 }
@@ -381,7 +379,7 @@ impl Frames {
             return Ok(Some((lt, rel + 12, take.min(avail - 12), a as u64)));
         }
         if btype != 6 {
-            a = rd16(win, rel + 8, le) as usize; // the old packet block
+            a = rd16(win, rel + 8, le) as usize;
         }
         let take = cap.min(blen.saturating_sub(32)).min(MAX_FRAME);
         if avail < 28 + take && !end_of_file {
@@ -400,7 +398,14 @@ impl Frames {
         loop {
             match self.describe(cur.0)? {
                 Some((lt, start, len, wire)) => {
-                    self.descs.push(Desc { n: self.n as u32, flow: cur.1, lt, start: start as u32, len: len as u32, wire });
+                    self.descs.push(Desc {
+                        n: self.n as u32,
+                        flow: cur.1,
+                        lt,
+                        start: start as u32,
+                        len: len as u32,
+                        wire,
+                    });
                     self.n += 1;
                 }
                 None => {
@@ -491,13 +496,11 @@ fn payload(data: &[u8], d: &Desc, parts: &mut Vec<Part>, udp: bool) -> Option<(u
     Some((pay, h.pend, h.tcp, if (h.src, h.sport) <= (h.dst, h.dport) { 0 } else { 1 }))
 }
 
-// ---- search ------------------------------------------------------------------------------------
-
 struct Pattern {
     pat: Vec<u8>,
     mask: Vec<u8>,
-    anchor: usize,     // the byte looked for first: the one that says most
-    inner: [bool; 256], // bytes that fit somewhere after the first place
+    anchor: usize,
+    inner: [bool; 256],
 }
 
 impl Pattern {
@@ -518,7 +521,8 @@ struct Wanted {
 fn read_patterns(path: &str) -> io::Result<Wanted> {
     let raw = fs::read(path)?;
     let short = || bad("bad patterns file");
-    let word = |p: usize| raw.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(short);
+    let word =
+        |p: usize| raw.get(p..p + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or_else(short);
     let count = word(0)?;
     if count > 0xFFFF {
         return Err(bad("too many patterns"));
@@ -539,13 +543,11 @@ fn read_patterns(path: &str) -> io::Result<Wanted> {
             return Err(bad("pattern length"));
         }
         let mask = raw.get(p + len..p + 2 * len).ok_or_else(short)?.to_vec();
-        // under a mask of 0 the byte given does not matter (to Python it is "any byte")
         let pat: Vec<u8> = raw[p..p + len].iter().zip(mask.iter()).map(|(b, m)| if *m == 0 { 0 } else { *b }).collect();
         p += 2 * len;
         if pat.iter().zip(mask.iter()).any(|(b, m)| b & !m != 0) {
             return Err(bad("pattern not normalised"));
         }
-        // a byte that is rare in traffic and fully given is the quickest to look for
         let weight = |i: usize| {
             let common = match pat[i] {
                 0x00 => 200,
@@ -580,12 +582,21 @@ fn matches(data: &[u8], p: &Pattern, mut found: impl FnMut(usize)) {
     let k = p.anchor;
     let (ab, am) = (p.pat[k], p.mask[k]);
     let (wb, wm) = (LO * ab as u64, LO * am as u64);
-    let stop = data.len() - len + k + 1; // one past the last place the anchor byte can be
+    let stop = data.len() - len + k + 1;
     let mut j = k;
     while j < stop {
         if j + 8 <= stop {
-            let w = u64::from_le_bytes([data[j], data[j + 1], data[j + 2], data[j + 3], data[j + 4], data[j + 5], data[j + 6], data[j + 7]]);
-            let x = (w & wm) ^ wb; // a zero byte where the anchor fits
+            let w = u64::from_le_bytes([
+                data[j],
+                data[j + 1],
+                data[j + 2],
+                data[j + 3],
+                data[j + 4],
+                data[j + 5],
+                data[j + 6],
+                data[j + 7],
+            ]);
+            let x = (w & wm) ^ wb;
             let t = x.wrapping_sub(LO) & !x & HI;
             if t == 0 {
                 j += 8;
@@ -606,21 +617,49 @@ fn matches(data: &[u8], p: &Pattern, mut found: impl FnMut(usize)) {
     }
 }
 
+const BEYOND: u32 = 0xFFFF_FFFF;
+
 #[derive(Default)]
 struct Found {
     hits: Vec<[u32; 3]>,
-    ends: Vec<u32>,                // per frame: how many of `hits` there are up to and including it
-    segs: Vec<(u32, u8, u32, u32)>, // TCP payloads: (frame of this share, direction, first byte, end)
+    ends: Vec<u32>,
+    segs: Vec<(u32, u8, u32, u32)>,
     machine: rx::Machine,
-    over: bool, // a regular expression took more steps than a packet may cost
 }
 
-fn search_frames(descs: &[Desc], win: &[u8], pats: &Wanted, seams: bool, out: &mut Found) {
+fn flagged(flags: &[u8], flow: u32) -> u8 {
+    flags.get(flow as usize).copied().unwrap_or(0)
+}
+
+fn flag(flags: &mut Vec<u8>, flow: u32, value: u8) {
+    if flags.len() <= flow as usize {
+        flags.resize(flow as usize + 1, 0);
+    }
+    flags[flow as usize] = value;
+}
+
+/// `settled`: flows whose packets are not looked at any more.  `too_costly`: set by the share an expression gave up in.
+fn search_frames(
+    descs: &[Desc],
+    win: &[u8],
+    pats: &Wanted,
+    seams: bool,
+    settled: Option<&[u8]>,
+    too_costly: &AtomicBool,
+    out: &mut Found,
+) {
     out.hits.clear();
     out.ends.clear();
     out.segs.clear();
     let mut parts: Vec<Part> = Vec::new();
     for (i, d) in descs.iter().enumerate() {
+        if too_costly.load(Ordering::Relaxed) {
+            return;
+        }
+        if settled.map_or(false, |flags| flagged(flags, d.flow) != 0) {
+            out.ends.push(out.hits.len() as u32);
+            continue;
+        }
         let data = &win[d.start as usize..(d.start + d.len) as usize];
         for (idx, p) in &pats.masked {
             let value = (idx << 16) | p.pat.len() as u32;
@@ -630,7 +669,7 @@ fn search_frames(descs: &[Desc], win: &[u8], pats: &Wanted, seams: bool, out: &m
             let hits = &mut out.hits;
             let found = |at: usize, len: usize| hits.push([d.n, at as u32, (idx << 16) | len.min(0x7FFF) as u32]);
             if program.find(data, &mut out.machine, found).is_err() {
-                out.over = true;
+                too_costly.store(true, Ordering::Relaxed);
                 return;
             }
         }
@@ -644,24 +683,29 @@ fn search_frames(descs: &[Desc], win: &[u8], pats: &Wanted, seams: bool, out: &m
 }
 
 /// Find the patterns of `pattern_file` and write the hits to `out`.  -> (hits, cut short)
+/// After `limit` hits only flows are noted: one triple (BEYOND, flow, 0) at the end for each without a stored hit.
 pub fn search(path: &str, folder: &str, pattern_file: &str, out: &str, limit: usize) -> io::Result<(usize, bool)> {
     let pats = read_patterns(pattern_file)?;
     let mut frames = Frames::open(path, Path::new(folder))?;
     let tail_n = pats.masked.iter().map(|(_, p)| p.pat.len()).max().unwrap_or(1) - 1;
     let threads = threads();
     let mut found: Vec<Mutex<Found>> = Vec::new();
-    // the end of what each direction of a flow sent so far: slot number, then tail_n bytes a slot
     let mut slots: FxMap<u64, u32> = FxMap::default();
     let mut tails: Vec<u8> = Vec::new();
     let mut sizes: Vec<u8> = Vec::new();
     let mut rec: Vec<[u32; 3]> = Vec::new();
     let mut cut = false;
-    'all: while frames.batch()? {
+    let mut beyond: Vec<u8> = Vec::new();
+    let too_costly = AtomicBool::new(false);
+    while frames.batch()? {
         let descs = &frames.descs;
         let win = &frames.buf[..frames.len];
         tick(descs[0].n as u64, frames.total, Some(rec.len()));
-        let per = spread(descs, win, threads, &mut found, &|d, w, o| search_frames(d, w, &pats, tail_n > 0, o));
-        if found.iter_mut().any(|share| share.get_mut().unwrap_or_else(|e| e.into_inner()).over) {
+        let settled = if cut { Some(&beyond[..]) } else { None };
+        let work =
+            |d: &[Desc], w: &[u8], o: &mut Found| search_frames(d, w, &pats, tail_n > 0, settled, &too_costly, o);
+        let per = spread(descs, win, threads, &mut found, &work);
+        if too_costly.load(Ordering::Relaxed) {
             return Err(bad("regex: more steps than a packet may cost"));
         }
         for (part, share) in descs.chunks(per).zip(found.iter_mut()) {
@@ -669,11 +713,20 @@ pub fn search(path: &str, folder: &str, pattern_file: &str, out: &str, limit: us
             let (mut taken, mut seg) = (0usize, 0usize);
             for (i, d) in part.iter().enumerate() {
                 let end = share.ends[i] as usize;
+                let segment = if seg < share.segs.len() && share.segs[seg].0 == i as u32 {
+                    seg += 1;
+                    Some(share.segs[seg - 1])
+                } else {
+                    None
+                };
+                if cut && flagged(&beyond, d.flow) != 0 {
+                    taken = end;
+                    continue;
+                }
+                let kept = rec.len();
                 rec.extend_from_slice(&share.hits[taken..end]);
                 taken = end;
-                if seg < share.segs.len() && share.segs[seg].0 == i as u32 {
-                    let (_, dir, pay, pend) = share.segs[seg];
-                    seg += 1;
+                if let Some((_, dir, pay, pend)) = segment {
                     let data = &win[(d.start + pay) as usize..(d.start + pend) as usize];
                     let last = &data[data.len().saturating_sub(tail_n)..];
                     let key = ((d.flow as u64) << 1) | dir as u64;
@@ -694,8 +747,6 @@ pub fn search(path: &str, folder: &str, pattern_file: &str, out: &str, limit: us
                             let have = sizes[slot as usize] as usize;
                             let prev = &mut tails[at..at + tail_n];
                             for (idx, p) in &pats.masked {
-                                // a match across the seam: q bytes of it before, the rest here; the one that
-                                // starts first has the most before
                                 let size = p.pat.len();
                                 if !p.inner[data[0] as usize] {
                                     continue;
@@ -726,9 +777,16 @@ pub fn search(path: &str, folder: &str, pattern_file: &str, out: &str, limit: us
                         }
                     }
                 }
-                if rec.len() >= limit {
-                    cut = true;
-                    break 'all;
+                if cut {
+                    if rec.len() > kept {
+                        rec.truncate(kept);
+                        flag(&mut beyond, d.flow, 2);
+                    }
+                } else {
+                    if rec.len() > kept {
+                        flag(&mut beyond, d.flow, 1);
+                    }
+                    cut = rec.len() >= limit;
                 }
             }
         }
@@ -741,12 +799,17 @@ pub fn search(path: &str, folder: &str, pattern_file: &str, out: &str, limit: us
             raw.extend_from_slice(&v.to_le_bytes());
         }
     }
+    if cut {
+        for (flow, _) in beyond.iter().enumerate().filter(|(_, v)| **v == 2) {
+            for v in [BEYOND, flow as u32, 0] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
     fs::write(out, &raw)?;
     tick(frames.total, frames.total, Some(rec.len()));
     Ok((rec.len(), cut))
 }
-
-// ---- digest ------------------------------------------------------------------------------------
 
 /// What one packet with a payload adds, as far as it can be told from the packet alone.
 #[derive(Clone, Copy)]
@@ -755,18 +818,18 @@ struct Packet {
     flow: u32,
     dir: u8,
     pay: u32,
-    at: u32, // where the payload starts in the window
+    at: u32,
     size: u32,
-    payload: u64, // keys; 0 for none
+    payload: u64,
     prefix: u64,
-    head: u64,    // counts only if it is the first payload of its direction
-    strings: u32, // how many entries of `strings` are this packet's
+    head: u64,
+    strings: u32,
 }
 
 #[derive(Default)]
 struct Digested {
     packets: Vec<Packet>,
-    strings: Vec<(u64, u32, u32)>, // key, offset in the frame, length
+    strings: Vec<(u64, u32, u32)>,
 }
 
 #[inline]
@@ -790,7 +853,18 @@ fn digest_frames(descs: &[Desc], win: &[u8], out: &mut Digested) {
         let body = &data[pay..pend];
         let size = body.len();
         let at = d.start + pay as u32;
-        let mut p = Packet { n: d.n, flow: d.flow, dir, pay: pay as u32, at, size: size as u32, payload: 0, prefix: 0, head: 0, strings: 0 };
+        let mut p = Packet {
+            n: d.n,
+            flow: d.flow,
+            dir,
+            pay: pay as u32,
+            at,
+            size: size as u32,
+            payload: 0,
+            prefix: 0,
+            head: 0,
+            strings: 0,
+        };
         if size >= 24 && !filler(&body[..size.min(4096)]) {
             p.payload = md5_key(&(size as u32).to_le_bytes(), &body[..size.min(4096)]);
         }
@@ -800,8 +874,6 @@ fn digest_frames(descs: &[Desc], win: &[u8], out: &mut Digested) {
         if size >= 8 && !filler(&body[..size.min(32)]) {
             p.head = md5_key(&[], &body[..size.min(32)]);
         }
-        // runs of 8 or more printable characters: every such run holds one of the bytes 7, 15, 23 ... after
-        // the last run, so only those have to be looked at.  The first 32 runs count, filler or not.
         let mut runs = 0;
         let mut at = 7;
         while at < size && runs < 32 {
@@ -832,7 +904,7 @@ fn digest_frames(descs: &[Desc], win: &[u8], out: &mut Digested) {
 }
 
 struct Table {
-    seen: FxMap<u64, (u64, u32, u32, u32)>, // key -> count, example frame (shape: flow), offset, length
+    seen: FxMap<u64, (u64, u32, u32, u32)>,
     full: bool,
 }
 
@@ -880,7 +952,7 @@ fn signature(client: &[u8], server: &[u8], out: &mut [u8]) {
     for (bin, byte) in out.iter_mut().enumerate() {
         let mut j = bin;
         while mins[j] == u64::MAX {
-            j = (j + 1) & (SIM_BINS - 1); // an empty bin borrows from the next one that is not
+            j = (j + 1) & (SIM_BINS - 1);
         }
         *byte = (mins[j] % 255 + 1) as u8;
     }
@@ -898,7 +970,6 @@ fn clients(dir: &Path, flows: usize) -> io::Result<Vec<u8>> {
     };
     let (a, ap, b, bp) = (column("a.u32", 4)?, column("ap.u16", 2)?, column("b.u32", 4)?, column("bp.u16", 2)?);
     let ips = fs::read(dir.join("ips.bin"))?;
-    // address and port of one end, as the scan compares them
     let end = |ids: &[u8], ports: &[u8], f: usize| -> ([u8; 18], usize) {
         let id = u32::from_le_bytes([ids[4 * f], ids[4 * f + 1], ids[4 * f + 2], ids[4 * f + 3]]) as usize;
         let from = (17 * id + 1).min(ips.len());
@@ -925,21 +996,21 @@ fn clients(dir: &Path, flows: usize) -> io::Result<Vec<u8>> {
 struct Begin {
     flow: u32,
     len: [u8; 2],
-    data: [[u8; SIM_WINDOW]; 2], // of the lower end, of the higher end
+    data: [[u8; SIM_WINDOW]; 2],
 }
 
 const NOWHERE: u32 = u32::MAX;
-const SIM_BATCH: usize = 4096; // closed flows whose signatures are worked out together
+const SIM_BATCH: usize = 4096;
 
 /// The beginnings of the flows, gathered for their signatures.
 struct Sims {
     client: Vec<u8>,
-    slot: Vec<u32>,       // flow -> where in `begins` it is being gathered, or NOWHERE
+    slot: Vec<u32>,
     begins: Vec<Begin>,
     free: Vec<u32>,
-    open: usize,          // flows being gathered
-    order: VecDeque<u32>, // ... oldest first (and some that are no more)
-    closed: Vec<u32>,     // places in `begins` that wait for their signature
+    open: usize,
+    order: VecDeque<u32>,
+    closed: Vec<u32>,
     out: Vec<u8>,
     threads: usize,
 }
@@ -1036,7 +1107,7 @@ impl Sims {
             self.open += 1;
             self.order.push_back(flow);
         }
-        let known = self.client[f] != 2; // a flow without addresses has no client: all of it is the other's
+        let known = self.client[f] != 2;
         let b = &mut self.begins[self.slot[f] as usize];
         let side = if known { dir } else { 1 };
         let have = b.len[side] as usize;
@@ -1080,9 +1151,8 @@ pub fn digest(path: &str, folder: &str) -> io::Result<()> {
     let mut frames = Frames::open(path, dir)?;
     let flows = frames.meta.flows;
     let mut tables: Vec<Table> = KINDS.iter().map(|_| Table { seen: FxMap::default(), full: false }).collect();
-    // this direction of the flow: 1 it has sent a payload, 2 nothing more of it goes into the flow's signature
     let mut spoke = vec![0u8; 2 * flows];
-    let mut first = vec![0u8; flows]; // who sent the first payload (1 or 2)
+    let mut first = vec![0u8; flows];
     let mut count = vec![0u8; flows];
     let mut sizes = vec![0u16; 8 * flows];
     let mut sides = vec![0u8; 8 * flows];
@@ -1186,7 +1256,10 @@ pub fn digest(path: &str, folder: &str) -> io::Result<()> {
     let mut full: Vec<&str> = KINDS.iter().zip(tables.iter()).filter(|(_, t)| t.full).map(|(k, _)| *k).collect();
     full.sort_unstable();
     let list: Vec<String> = full.iter().map(|k| format!("\"{}\"", k)).collect();
-    fs::write(dir.join("d_meta.json"), format!("{{\"version\": {}, \"full\": [{}]}}", DIGEST_VERSION, list.join(", ")))?;
+    fs::write(
+        dir.join("d_meta.json"),
+        format!("{{\"version\": {}, \"full\": [{}]}}", DIGEST_VERSION, list.join(", ")),
+    )?;
     tick(frames.total, frames.total, None);
     Ok(())
 }

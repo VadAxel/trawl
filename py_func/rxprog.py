@@ -36,15 +36,15 @@ import struct
 try:
     import re._constants as _c
     import re._parser as _parser
-except ImportError:                                          # before Python 3.11
+except ImportError:
     import sre_constants as _c
     import sre_parse as _parser
 
 MATCH, BYTE, ANY, SET, LIT, AT, SPLIT, JMP, REP1, LOOPINIT, LOOP, LOOPNEXT, LOOK, SUBMATCH = range(14)
 OPERANDS = (0, 1, 0, 1, 2, 1, 2, 1, 5, 1, 5, 2, 2, 0)
 FOREVER = 0xFFFFFFFF
-MAX_CODE = 20000               # instructions
-MAX_DEPTH = 64                 # groups inside groups
+MAX_CODE = 20000
+MAX_DEPTH = 64
 _FLAGS = re.IGNORECASE | re.MULTILINE | re.DOTALL
 _WORD = frozenset(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz")
 _CATEGORY = {
@@ -73,10 +73,9 @@ class _Build:
         self.code = []
         self.sets = []
         self.lits = bytearray()
-        self.run = bytearray()         # literal bytes not yet put into an instruction
+        self.run = bytearray()
         self.loops = 0
 
-    # -- instructions
 
     def here(self):
         if self.run:
@@ -113,7 +112,6 @@ class _Build:
             self.sets.append(bits)
         return self.sets.index(bits)
 
-    # -- the parsed expression
 
     def single(self, items, flags, depth=0):
         """What ``items`` take if they are one one-byte thing, else None."""
@@ -227,7 +225,7 @@ class _Build:
                 self.emit(SUBMATCH)
                 self.code[look][2] = self.here()
             else:
-                raise _No()                                  # backreferences, lookbehind, atomic groups, ...
+                raise _No()
 
     def pack(self):
         self.emit(MATCH)

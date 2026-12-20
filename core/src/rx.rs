@@ -5,9 +5,9 @@
 //! things, and the search walks a packet as `finditer` does, so both find the same matches.
 
 const MAX_CODE: usize = 20000;
-const MAX_NEST: usize = 70; // lookaheads inside lookaheads
-pub const STEPS: u64 = 1 << 27; // what one packet may cost; beyond this Python is asked instead
-const MAX_BACK: usize = 1 << 22; // ways back that are kept open at one time
+const MAX_NEST: usize = 70;
+pub const STEPS: u64 = 1 << 27;
+const MAX_BACK: usize = 1 << 22;
 const FOREVER: u32 = u32::MAX;
 const NOWHERE: usize = usize::MAX;
 
@@ -39,18 +39,18 @@ pub struct Program {
     sets: Vec<[u8; 32]>,
     lits: Vec<u8>,
     loops: usize,
-    first: Option<[bool; 256]>, // the bytes a match can begin with, if it cannot be empty
+    first: Option<[bool; 256]>,
 }
 
 /// What has to be undone or tried next when the way taken leads nowhere.
 #[derive(Clone, Copy)]
 enum Back {
-    Alt(u32, usize),               // go on there
-    Count(u32, u32),               // a loop's count as it was
-    Last(u32, usize),              // ... and where its last round began
-    Fewer(u32, usize, usize),      // a greedy one-byte repeat gives one back: tail, where it is, how far back it may go
-    More(u32, usize, u32),         // a lazy one takes one more: its instruction, where it is, how many it has
-    Round(u32, usize),             // a lazy loop goes another round after all: its head, where it is
+    Alt(u32, usize),
+    Count(u32, u32),
+    Last(u32, usize),
+    Fewer(u32, usize, usize),
+    More(u32, usize, u32),
+    Round(u32, usize),
 }
 
 #[derive(Default)]
@@ -139,7 +139,8 @@ impl Program {
                 }
                 9 => Ins::LoopInit(num(&mut p)?),
                 10 => {
-                    let (r, least, most, greedy, out) = (num(&mut p)?, num(&mut p)?, num(&mut p)?, num(&mut p)?, num(&mut p)?);
+                    let (r, least, most, greedy, out) =
+                        (num(&mut p)?, num(&mut p)?, num(&mut p)?, num(&mut p)?, num(&mut p)?);
                     if least > most || least == FOREVER {
                         return None;
                     }
@@ -160,7 +161,6 @@ impl Program {
             }
             code.push(ins);
         }
-        // every instruction but the last leads to the next one: the last has to end the expression
         if p != raw.len() || !matches!(code[n - 1], Ins::Match) {
             return None;
         }
@@ -207,7 +207,6 @@ impl Program {
                         todo.push(pc + 1);
                     }
                 }
-                // (a loop may leave after any number of rounds: what it leaves to counts, whatever its least)
                 Ins::Loop { out, .. } => todo.extend([pc + 1, out]),
                 Ins::LoopNext(_, head) => todo.push(head),
                 Ins::Look { after, .. } => todo.push(after),
@@ -234,7 +233,6 @@ impl Program {
             let mut q = from;
             while q <= n {
                 if let Some(first) = &self.first {
-                    // a match is not empty and begins with one of these
                     while q < n && !first[data[q] as usize] {
                         q += 1;
                     }
@@ -252,13 +250,21 @@ impl Program {
             if end > start {
                 found(start, end - start);
             }
-            advance = end == start; // after an empty match the next one may begin here too, but not be empty
+            advance = end == start;
             from = end;
         }
     }
 
     /// Match from instruction `pc` at `pos`: where the match ends.  A match that would end at `not` does not count.
-    fn run(&self, data: &[u8], pc: u32, pos: usize, not: usize, m: &mut Machine, nest: usize) -> Result<Option<usize>, TooMuch> {
+    fn run(
+        &self,
+        data: &[u8],
+        pc: u32,
+        pos: usize,
+        not: usize,
+        m: &mut Machine,
+        nest: usize,
+    ) -> Result<Option<usize>, TooMuch> {
         let floor = m.back.len();
         let n = data.len();
         let (mut pc, mut pos) = (pc as usize, pos);
@@ -365,9 +371,8 @@ impl Program {
                 Ins::Loop { r, least, most, greedy, out } => {
                     let done = m.count[r as usize];
                     if done < least {
-                        pc += 1; // rounds that have to be
+                        pc += 1;
                     } else if (done < most || most == FOREVER) && m.last[r as usize] != pos {
-                        // one more may be; not after a round that took nothing
                         if greedy {
                             m.back.push(Back::Alt(out, pos));
                             m.back.push(Back::Last(r, m.last[r as usize]));
@@ -407,7 +412,6 @@ impl Program {
             if ok {
                 continue;
             }
-            // this way leads nowhere: back to the last place where there was another
             loop {
                 if m.back.len() <= floor {
                     return Ok(None);

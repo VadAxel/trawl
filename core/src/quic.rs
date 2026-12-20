@@ -5,32 +5,39 @@ use crate::hash::hmac_sha256;
 
 pub const INITIAL: usize = 0;
 const RETRY: usize = 3;
-const HELLO_CAP: usize = 8192; // bytes of a hello that are put together
-const FAILS: u8 = 8; // packets of a flow that may fail to open before it is left alone
+const HELLO_CAP: usize = 8192;
+const FAILS: u8 = 8;
 
 /// salt, label prefix, the type bits of Initial, 0-RTT, Handshake and Retry
 fn version(v: u32) -> Option<(&'static [u8; 20], &'static str, [u8; 4])> {
     match v {
         0x0000_0001 => Some((
-            &[0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a],
+            &[
+                0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc,
+                0xbb, 0x7f, 0x0a,
+            ],
             "quic ",
             [0, 1, 2, 3],
         )),
         0x6B33_43CF => Some((
-            &[0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9],
+            &[
+                0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9,
+                0xbd, 0x2e, 0xd9,
+            ],
             "quicv2 ",
             [1, 2, 3, 0],
         )),
         0xFF00_001D => Some((
-            &[0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99],
+            &[
+                0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43,
+                0x90, 0xa8, 0x99,
+            ],
             "quic ",
             [0, 1, 2, 3],
         )),
         _ => None,
     }
 }
-
-// ---- AES-128 ------------------------------------------------------------------------------------
 
 const fn xtime(x: u8) -> u8 {
     (x << 1) ^ (if x & 0x80 != 0 { 0x1B } else { 0 })
@@ -46,7 +53,7 @@ const fn sbox() -> [u8; 256] {
         exp[i] = v;
         exp[i + 255] = v;
         log[v as usize] = i as u8;
-        v ^= xtime(v); // times 3, a generator
+        v ^= xtime(v);
         i += 1;
     }
     let mut out = [0u8; 256];
@@ -92,7 +99,6 @@ mod hw {
     use std::arch::aarch64::*;
 
     pub fn there() -> bool {
-        // (Apple's processors all have the multiplication; older compilers cannot ask them)
         std::arch::is_aarch64_feature_detected!("aes")
             && (std::arch::is_aarch64_feature_detected!("pmull") || cfg!(target_vendor = "apple"))
     }
@@ -134,7 +140,6 @@ mod hw {
         let mid = vmull_p64(x0, h1) ^ vmull_p64(x1, h0);
         let low = vmull_p64(x0, h0) ^ (mid << 64);
         let high = vmull_p64(x1, h1) ^ (mid >> 64);
-        // what lies above x^127 comes back down: x^128 = x^7 + x^2 + x + 1
         let a = vmull_p64(high as u64, 0x87);
         let b = vmull_p64((high >> 64) as u64, 0x87);
         low ^ a ^ (b << 64) ^ vmull_p64((b >> 64) as u64, 0x87)
@@ -166,7 +171,7 @@ mod hw {
 pub struct Aes {
     words: [u32; 44],
     #[cfg(target_arch = "aarch64")]
-    keys: [[u8; 16]; 11], // the same round keys as bytes
+    keys: [[u8; 16]; 11],
     fast: bool,
 }
 
@@ -181,7 +186,12 @@ impl Aes {
             let mut t = w[i - 1];
             if i % 4 == 0 {
                 let b = t.rotate_left(8).to_be_bytes();
-                t = u32::from_be_bytes([SBOX[b[0] as usize] ^ rcon, SBOX[b[1] as usize], SBOX[b[2] as usize], SBOX[b[3] as usize]]);
+                t = u32::from_be_bytes([
+                    SBOX[b[0] as usize] ^ rcon,
+                    SBOX[b[1] as usize],
+                    SBOX[b[2] as usize],
+                    SBOX[b[3] as usize],
+                ]);
                 rcon = xtime(rcon);
             }
             w[i] = w[i - 4] ^ t;
@@ -205,7 +215,6 @@ impl Aes {
     pub fn encrypt(&self, block: &[u8; 16]) -> [u8; 16] {
         #[cfg(target_arch = "aarch64")]
         if self.fast {
-            // SAFETY: `fast` is only set when the processor has these instructions.
             return unsafe { hw::encrypt(&self.keys, block) };
         }
         let w = &self.words;
@@ -241,7 +250,6 @@ impl Aes {
         out.reserve(data.len());
         #[cfg(target_arch = "aarch64")]
         if self.fast {
-            // SAFETY: as in `encrypt`.
             return unsafe { hw::ctr(&self.keys, counter, first, data, out) };
         }
         for (i, part) in data.chunks(16).enumerate() {
@@ -251,8 +259,6 @@ impl Aes {
         }
     }
 }
-
-// ---- GCM ------------------------------------------------------------------------------------------
 
 /// A field element times x: one place down, and what falls off comes back as x^128 = x^7 + x^2 + x + 1.
 const fn half(v: u128) -> u128 {
@@ -274,9 +280,9 @@ const FOLD: [u128; 16] = fold();
 
 /// Multiplication by the hash key.  A block is a number with x^0 in its top bit.
 struct Ghash {
-    by: [u128; 16], // the key times each value of the top four bits
+    by: [u128; 16],
     #[cfg(target_arch = "aarch64")]
-    h: u128, // the key with x^0 in its lowest bit
+    h: u128,
     #[cfg(target_arch = "aarch64")]
     fast: bool,
 }
@@ -316,7 +322,6 @@ impl Ghash {
     fn of(&self, aad: &[u8], text: &[u8]) -> u128 {
         #[cfg(target_arch = "aarch64")]
         if self.fast {
-            // SAFETY: `fast` is only set when the processor has these instructions.
             return unsafe { hw::ghash(self.h, aad, text) };
         }
         let mut y = 0u128;
@@ -366,8 +371,6 @@ impl Side {
     }
 }
 
-// ---- keys ----------------------------------------------------------------------------------------------
-
 /// HKDF-Expand-Label of TLS 1.3 with SHA-256, for at most one block of output.
 fn expand(secret: &[u8], label: &str, size: usize) -> Vec<u8> {
     let mut info = Vec::with_capacity(16 + label.len());
@@ -401,13 +404,15 @@ impl Keys {
         if self.sides[who].is_none() {
             let secret = expand(&self.secret, if who == 1 { "server in" } else { "client in" }, 32);
             let label = |what: &str| format!("{}{}", self.prefix, what);
-            self.sides[who] = Some(Side::new(&expand(&secret, &label("key"), 16), &expand(&secret, &label("iv"), 12), &expand(&secret, &label("hp"), 16)));
+            self.sides[who] = Some(Side::new(
+                &expand(&secret, &label("key"), 16),
+                &expand(&secret, &label("iv"), 12),
+                &expand(&secret, &label("hp"), 16),
+            ));
         }
         self.sides[who].as_ref().expect("side")
     }
 }
-
-// ---- packets ---------------------------------------------------------------------------------------------
 
 /// Variable-length integer at p -> (value, position after it); None if it does not fit before n.
 fn varint(b: &[u8], p: usize, n: usize) -> Option<(usize, usize)> {
@@ -493,12 +498,11 @@ fn crypto(frames: &[u8]) -> Vec<(usize, usize, usize)> {
         let kind = frames[p];
         if kind == 0 {
             while p < n && frames[p] == 0 {
-                p += 1; // PADDING, usually a lot of it
+                p += 1;
             }
         } else if kind == 1 {
-            p += 1; // PING
+            p += 1;
         } else if kind == 2 || kind == 3 {
-            // ACK: largest, delay, count, first range, ranges
             p += 1;
             let mut count = 0usize;
             for i in 0..4 {
@@ -530,7 +534,7 @@ fn crypto(frames: &[u8]) -> Vec<(usize, usize, usize)> {
 
 /// The Initial packets of one flow, in the order they come: the hellos they carry.
 pub struct Hello {
-    side: Option<usize>, // the direction the client sends in, once one of its packets opened
+    side: Option<usize>,
     keys: Option<Keys>,
     buf: [Vec<u8>; 2],
     have: [Vec<u8>; 2],
@@ -542,7 +546,16 @@ pub struct Hello {
 
 impl Hello {
     pub fn new() -> Hello {
-        Hello { side: None, keys: None, buf: [Vec::new(), Vec::new()], have: [Vec::new(), Vec::new()], fill: [0, 0], read: [false, false], fails: 0, plain: Vec::new() }
+        Hello {
+            side: None,
+            keys: None,
+            buf: [Vec::new(), Vec::new()],
+            have: [Vec::new(), Vec::new()],
+            fill: [0, 0],
+            read: [false, false],
+            fails: 0,
+            plain: Vec::new(),
+        }
     }
 
     /// Both hellos were read, or too many packets did not open.
@@ -565,8 +578,6 @@ impl Hello {
             let dcid = &data[at..at + dl];
             let who;
             if self.side.is_none() || self.side == Some(d) {
-                // The client's.  Its keys come from the destination id of its first Initial and stay, also
-                // when it goes on with an id the server chose; a new attempt after a Retry has new ones.
                 let (mut ok, mut same) = (false, false);
                 if let Some(k) = &mut self.keys {
                     if k.version == v {
@@ -584,7 +595,6 @@ impl Hello {
                         self.fails += 1;
                         continue;
                     }
-                    // the first, or a new attempt: start over
                     self.side = Some(d);
                     self.keys = Some(k);
                     self.buf = [Vec::new(), Vec::new()];
@@ -630,13 +640,13 @@ impl Hello {
             }
             let need = 4 + (((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | buf[3] as usize);
             if buf[0] as usize != 1 + who || need > HELLO_CAP {
-                self.read[who] = true; // not a hello, or one too long to put together
+                self.read[who] = true;
             } else if fill >= need {
                 self.read[who] = true;
                 out.push((who, buf[4..need].to_vec()));
             }
             if self.read[who] {
-                self.buf[who] = Vec::new(); // nothing more is kept of it
+                self.buf[who] = Vec::new();
                 self.have[who] = Vec::new();
             }
         }

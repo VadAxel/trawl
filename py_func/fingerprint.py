@@ -46,6 +46,11 @@ def printable(raw):
     return "".join(chr(c) if 0x21 <= c <= 0x7E else "?" for c in raw)
 
 
+def carried_name(raw):
+    """The name a hello or a Host header carries, lower-cased; '?' stands for what a name cannot show."""
+    return printable(bytes(raw).lower().rstrip(b".")[:253])
+
+
 def alpn_code(alpn):
     if not alpn:
         return "00"
@@ -103,7 +108,7 @@ def client_hello(b, quic=False):
             if t == 0:
                 has_sni = True
                 if ln >= 5 and d[2] == 0:
-                    sni = hostname(d[5:5 + ((d[3] << 8) | d[4])])
+                    sni = carried_name(d[5:5 + ((d[3] << 8) | d[4])])
             elif t == 16:
                 if ln >= 3:
                     alpn = d[3:3 + d[2]]
@@ -138,11 +143,13 @@ def server_hello(b, quic=False):
     if n < 35:
         return None
     ver = (b[0] << 8) | b[1]
-    p = 35 + b[34]
-    if p + 3 > n:
+    early_draft = b[0] == 0x7F
+    p = 34 if early_draft else 35 + b[34]
+    after_cipher = 2 if early_draft else 3
+    if p + after_cipher > n:
         return None
     cipher = (b[p] << 8) | b[p + 1]
-    p += 3
+    p += after_cipher
     exts = []
     version = ver
     alpn = b""
@@ -237,7 +244,7 @@ def _cert(der):
                         exts.append(bytes(der[oid[1]:oid[2]]).hex())
                     q = x[2]
         p = e[2]
-    if len(seqs) < 4:                      # signature, issuer, validity, subject
+    if len(seqs) < 4:
         return None
     return seqs, exts
 
@@ -264,7 +271,7 @@ def self_issued(der):
 
 def http_request(head):
     """Request line + headers -> dict(ja4h, host, ja4h_raw) or None."""
-    lines = bytes(head).split(b"\r\n")
+    lines = [line[:-1] if line.endswith(b"\r") else line for line in bytes(head).split(b"\n")]
     req = lines[0].split(b" ")
     if len(req) < 3:
         return None
@@ -293,14 +300,16 @@ def http_request(head):
         else:
             names.append(name)
             if up == b"ACCEPT-LANGUAGE":
-                first = value.split(b",")[0].lower().replace(b"-", b"")
+                first = value.split(b",")[0].split(b";")[0].lower().replace(b"-", b"")
                 lang = printable((first + b"0000")[:4])
             elif up == b"HOST":
                 h = value
                 k = h.rfind(b":")
-                if k > 0 and not h.startswith(b"["):
+                if h.startswith(b"["):
+                    h = h[:h.find(b"]") + 1] or h
+                elif k > 0:
                     h = h[:k]
-                host = hostname(h)
+                host = carried_name(h)
     a = "%s%s%s%s%02d%s" % (HTTP_METHODS.get(req[0], "un"), HTTP_VERSIONS.get(req[-1], "00"),
                             "c" if cookie else "n", "r" if referer else "n", min(99, len(names)), lang)
     cookies.sort()
@@ -319,12 +328,14 @@ def ja4t(buf, l4, end):
     kinds = []
     mss = wscale = 0
     p = l4 + 20
+    ended = False
     while p < stop:
         k = buf[p]
-        if k == 0:
+        if ended and k:
             break
         kinds.append(k)
-        if k == 1:
+        if k < 2:
+            ended = k == 0
             p += 1
             continue
         if p + 1 >= stop:

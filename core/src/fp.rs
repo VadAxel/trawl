@@ -49,6 +49,15 @@ pub fn printable(raw: &[u8]) -> String {
     raw.iter().map(|&c| if (0x21..=0x7E).contains(&c) { c as char } else { '?' }).collect()
 }
 
+/// The name a hello or a Host header carries, lower-cased; '?' stands for what a name cannot show.
+pub fn carried_name(raw: &[u8]) -> String {
+    let mut end = raw.len();
+    while end > 0 && raw[end - 1] == b'.' {
+        end -= 1;
+    }
+    printable(&raw[..end.min(253)].to_ascii_lowercase())
+}
+
 fn alnum(c: u8) -> bool {
     c.is_ascii_alphanumeric()
 }
@@ -243,7 +252,7 @@ pub fn client_hello(b: &[u8]) -> Option<ClientHello> {
                 0 => {
                     h.has_sni = true;
                     if ln >= 5 && d[2] == 0 {
-                        h.sni = hostname(&d[5..ln.min(5 + be16(d, 3) as usize)]);
+                        h.sni = carried_name(&d[5..ln.min(5 + be16(d, 3) as usize)]);
                     }
                 }
                 16 => {
@@ -253,7 +262,8 @@ pub fn client_hello(b: &[u8]) -> Option<ClientHello> {
                 }
                 10 => {
                     if ln >= 2 {
-                        h.curves = u16s(d, 2, ln.min(2 + be16(d, 0) as usize)).into_iter().filter(|c| !grease(*c)).collect();
+                        h.curves =
+                            u16s(d, 2, ln.min(2 + be16(d, 0) as usize)).into_iter().filter(|c| !grease(*c)).collect();
                     }
                 }
                 11 => {
@@ -263,7 +273,8 @@ pub fn client_hello(b: &[u8]) -> Option<ClientHello> {
                 }
                 13 => {
                     if ln >= 2 {
-                        h.sigs = u16s(d, 2, ln.min(2 + be16(d, 0) as usize)).into_iter().filter(|c| !grease(*c)).collect();
+                        h.sigs =
+                            u16s(d, 2, ln.min(2 + be16(d, 0) as usize)).into_iter().filter(|c| !grease(*c)).collect();
                     }
                 }
                 43 => {
@@ -319,12 +330,14 @@ pub fn server_hello(b: &[u8]) -> Option<ServerHello> {
         return None;
     }
     let ver = be16(b, 0);
-    let mut p = 35 + b[34] as usize;
-    if p + 3 > n {
+    let early_draft = b[0] == 0x7F;
+    let mut p = if early_draft { 34 } else { 35 + b[34] as usize };
+    let after_cipher = if early_draft { 2 } else { 3 };
+    if p + after_cipher > n {
         return None;
     }
     let cipher = be16(b, p);
-    p += 3;
+    p += after_cipher;
     let mut h = ServerHello { ver, cipher, exts: Vec::new(), version: ver, alpn: Vec::new() };
     if p + 2 <= n {
         let end = n.min(p + 2 + be16(b, p) as usize);
@@ -429,7 +442,6 @@ fn cert(d: &[u8]) -> Option<(Vec<(u8, usize, usize)>, Vec<String>)> {
         p = e.2;
     }
     if seqs.len() < 4 {
-        // signature, issuer, validity, subject
         return None;
     }
     Some((seqs, exts))
@@ -448,23 +460,6 @@ pub fn ja4x(d: &[u8]) -> (String, bool) {
     );
     let own = seqs[1].2 > seqs[1].1 && d[seqs[1].1..seqs[1].2] == d[seqs[3].1..seqs[3].2];
     (text, own)
-}
-
-fn split_seq<'a>(data: &'a [u8], sep: &[u8]) -> Vec<&'a [u8]> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i + sep.len() <= data.len() {
-        if &data[i..i + sep.len()] == sep {
-            out.push(&data[start..i]);
-            i += sep.len();
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push(&data[start..]);
-    out
 }
 
 fn strip(mut v: &[u8]) -> &[u8] {
@@ -504,7 +499,7 @@ pub struct HttpRequest {
 /// Request line + headers -> JA4H and the Host name.  `seen` remembers the hash of header-name
 /// lists, which are the same for every request a program makes.
 pub fn http_request(head: &[u8], seen: &mut Vec<(Vec<u8>, String)>) -> Option<HttpRequest> {
-    let lines = split_seq(head, b"\r\n");
+    let lines: Vec<&[u8]> = head.split(|c| *c == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line)).collect();
     let req: Vec<&[u8]> = lines[0].split(|c| *c == b' ').collect();
     if req.len() < 3 {
         return None;
@@ -537,19 +532,23 @@ pub fn http_request(head: &[u8], seen: &mut Vec<(Vec<u8>, String)>) -> Option<Ht
         } else {
             names.push(name);
             if name.eq_ignore_ascii_case(b"ACCEPT-LANGUAGE") {
-                let first = value.split(|c| *c == b',').next().unwrap_or(&[]);
+                let first = value.split(|c| *c == b',' || *c == b';').next().unwrap_or(&[]);
                 let mut tag: Vec<u8> = first.iter().map(|c| c.to_ascii_lowercase()).filter(|c| *c != b'-').collect();
                 tag.extend_from_slice(b"0000");
                 tag.truncate(4);
                 lang = printable(&tag);
             } else if name.eq_ignore_ascii_case(b"HOST") {
                 let mut h = value;
-                if let Some(k) = h.iter().rposition(|c| *c == b':') {
-                    if k > 0 && !h.starts_with(b"[") {
+                if h.starts_with(b"[") {
+                    if let Some(k) = h.iter().position(|c| *c == b']') {
+                        h = &h[..=k];
+                    }
+                } else if let Some(k) = h.iter().rposition(|c| *c == b':') {
+                    if k > 0 {
                         h = &h[..k];
                     }
                 }
-                host = hostname(h);
+                host = carried_name(h);
             }
         }
     }
@@ -612,13 +611,15 @@ pub fn ja4t(buf: &[u8], l4: usize, end: usize) -> String {
     let mut kinds: Vec<u8> = Vec::new();
     let (mut mss, mut wscale) = (0u16, 0u8);
     let mut p = l4 + 20;
+    let mut ended = false;
     while p < stop {
         let k = buf[p];
-        if k == 0 {
+        if ended && k != 0 {
             break;
         }
         kinds.push(k);
-        if k == 1 {
+        if k < 2 {
+            ended = k == 0;
             p += 1;
             continue;
         }

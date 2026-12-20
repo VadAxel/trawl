@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from py_func import compare, decode, engine, engine_py, mcp, search
+from py_func import compare, content, decode, engine, engine_py, mcp, pattern, search
 from py_func.search import FilterError, Pending
 from py_func.server import App, serve
 from py_func.session import Session
@@ -25,26 +25,26 @@ PLAIN = base64.b64encode(b"\x00axel\x00hunter2")
 
 
 def first(w):
-    c = Conn(w, "10.0.0.5", "203.0.113.9", 40000, 80)                       # HTTP, the answer holds the secret
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40000, 80)
     c.c2s(GET)
     c.s2c(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\n\r\n" + SECRET)
     c.close()
-    for i in range(4):                                                      # the same datagram again and again
+    for i in range(4):
         w.write(1100.0 + i * 30, eth(ipv4(ip4("10.0.0.6"), ip4("198.51.100.7"), 17, udp(5000, 4444, BEACON))))
-    c = Conn(w, "10.0.0.7", "203.0.113.25", 40001, 25, t=1200.0)           # mail, with a login
+    c = Conn(w, "10.0.0.7", "203.0.113.25", 40001, 25, t=1200.0)
     c.s2c(b"220 mail.example ESMTP\r\n")
     c.c2s(b"EHLO laptop\r\n")
     c.s2c(b"250 ok\r\n")
     c.c2s(b"AUTH PLAIN " + PLAIN + b"\r\n")
     c.s2c(b"235 ok\r\n")
     c.close()
-    c = Conn(w, "10.0.0.8", "203.0.113.9", 40002, 8080, t=1300.0, mss=7)   # the secret, seven bytes a packet
+    c = Conn(w, "10.0.0.8", "203.0.113.9", 40002, 8080, t=1300.0, mss=7)
     c.c2s(b"xx" + SECRET + b"yy")
     c.close()
 
 
 def second(w):
-    c = Conn(w, "10.9.9.9", "203.0.113.9", 51000, 80, t=5000.0)             # another client, the same request
+    c = Conn(w, "10.9.9.9", "203.0.113.9", 51000, 80, t=5000.0)
     c.c2s(GET)
     c.s2c(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
     c.close()
@@ -117,7 +117,6 @@ def test_hits_point_at_the_bytes(pair):
     assert [r[0] for r in rows["rows"] if r[6]] == [frame] and rows["rows"][rows["first"]][0] == frame
     assert "first" not in decode.packet_rows(a, a.reader, flow, 0, 50)
 
-    # one that runs over several packets is one hit, on the packet that completes it
     got = a.hits("text:=%s port:8080" % SECRET.decode())
     assert got["total"] == 1 and got["rows"][0][3] == 1
     frame, off, ln, _, flow = got["rows"][0]
@@ -125,13 +124,12 @@ def test_hits_point_at_the_bytes(pair):
     assert SECRET.endswith(raw[off:off + ln]) and 0 < ln < len(SECRET)
     assert decode.hit_rows(a, a.reader, got["rows"])[0][6] is True
 
-    # hits stay within the flows the rest of the filter leaves, and every search term counts
     assert a.hits("find:top-secret")["total"] == 2 and a.hits("find:top-secret port:80")["total"] == 1
     assert a.hits("find:top-secret ip:10.99.0.1")["total"] == 0
     both = a.hits("(find:implant or hex:deadbeef)")
     assert both["total"] == 5 and [r[0] for r in both["rows"]] == sorted(r[0] for r in both["rows"])
     assert a.hits("(find:implant or hex:deadbeef)", 1, 2)["rows"] == both["rows"][1:3]
-    assert a.hits("port:80") == {"total": 0, "rows": [], "cut": False}
+    assert a.hits("port:80") == {"total": 0, "rows": [], "cut": False, "warning": ""}
 
 
 def test_negated_terms_are_not_hits(pair):
@@ -156,7 +154,7 @@ def test_a_search_is_kept_beside_the_scan(pair, monkeypatch):
     monkeypatch.setattr(engine, "search", never)
     again = Session(a.store, a.path)
     again.capture = a.capture
-    assert [port(again, i) for i in again.match("find:ESMTP")] == [25]          # the same bytes: the same file
+    assert [port(again, i) for i in again.match("find:ESMTP")] == [25]
 
 
 def test_a_long_search_is_pending(pair, monkeypatch):
@@ -204,7 +202,7 @@ def test_what_two_captures_share(pair):
     by = {}
     for kind, value, ca, cb, term in rows["rows"]:
         by.setdefault(kind, {})[value] = (ca, cb, term)
-        assert ca > 0 and cb > 0 and a.match(term) and b.match(term), (kind, value, term)      # every row is a working filter
+        assert ca > 0 and cb > 0 and a.match(term) and b.match(term), (kind, value, term)
     assert by["host"] == {"203.0.113.9": (2, 1, "ip:203.0.113.9")}
     assert by["server"] == {"203.0.113.9 tcp/80": (1, 1, "server:203.0.113.9 dport:80 proto:tcp")}
     assert by["name"]["files.example"][2] == "name:=files.example"
@@ -229,7 +227,7 @@ def test_country_codes_follow_the_addresses(pair):
     a, _, _ = pair
     row = a.flows("port:80")["rows"][0]
     assert row[2:5:2] == ["10.0.0.5", "203.0.113.9"] and row[9] == "SE" and row[35:37] == ["", "SE"]
-    assert a.flows("port:25")["rows"][0][35:37] == ["", ""]                       # an address nobody knows
+    assert a.flows("port:25")["rows"][0][35:37] == ["", ""]
     servers = {r[0]: r for r in a.groups("", "server")["rows"]}
     assert servers["203.0.113.9"][8] == "SE" and servers["198.51.100.7"][8] == "DE" and servers["203.0.113.25"][8] == ""
     clients = a.groups("", "client")["rows"]
@@ -237,9 +235,6 @@ def test_country_codes_follow_the_addresses(pair):
     countries = {r[0]: r for r in a.groups("", "cc")["rows"]}
     assert countries["SE"][7:9] == ["Sweden", "SE"] and countries["DE"][7:9] == ["Germany", "DE"]
     assert sorted(port(a, i) for i in a.match("cc:se")) == [80, 8080]
-
-
-# ---- over HTTP ---------------------------------------------------------------------------------------
 
 
 @pytest.fixture(scope="module")
@@ -287,9 +282,9 @@ def test_a_running_search_answers_202(web, monkeypatch):
     code, res = call(base, "flows", app.token, q="find:laptop")
     assert code == 202 and res["pending"]["what"] == "find:laptop" and set(res["pending"]) == {"what", "done", "total"}
     assert call(base, "hits", app.token, q="find:laptop")[0] == 202
-    assert call(base, "flows", app.token, q="port:25")[0] == 200                  # the rest keeps answering
+    assert call(base, "flows", app.token, q="port:25")[0] == 200
     threading.Timer(0.3, go.set).start()
-    code, res = call(base, "flows", app.token, q="find:laptop", wait=1)          # waits for it instead
+    code, res = call(base, "flows", app.token, q="find:laptop", wait=1)
     assert code == 200 and res["total"] == 1
 
 
@@ -321,13 +316,10 @@ def test_second_capture_and_the_shared_list(web):
     st = call(base, "status", app.token)[1]
     assert st["other"] is None and st["loads"] == loads + 2 and st["summary"]["file"] == pa
     assert call(base, "shared", app.token)[1]["state"] == "none"
-    call(base, "open", app.token, post={"path": pb})                              # without a slot it replaces the first
+    call(base, "open", app.token, post={"path": pb})
     assert wait_ready(app, base)["summary"]["file"] == pb
     call(base, "open", app.token, post={"path": pa})
     wait_ready(app, base)
-
-
-# ---- as tools for an LLM client ------------------------------------------------------------------------
 
 
 class Client:
@@ -342,18 +334,15 @@ class Client:
             msg["params"] = params
         out = self.server.handle(json.loads(json.dumps(msg)))
         assert out["jsonrpc"] == "2.0" and out["id"] == self.n and ("result" in out) != ("error" in out)
-        json.dumps(out)                                                           # everything can go on the wire
+        json.dumps(out)
         return out
 
     def call(self, name, **args):
         res = self.rpc("tools/call", {"name": name, "arguments": args})["result"]
         assert res["content"][0]["type"] == "text"
-        if res["isError"]:
-            assert "structuredContent" not in res
-            return {"error": res["content"][0]["text"]}
-        if name != "filter_help":
-            assert json.loads(res["content"][0]["text"]) == res["structuredContent"]
-        return res["structuredContent"]
+        assert "structuredContent" not in res
+        text = res["content"][0]["text"]
+        return {"error": text} if res["isError"] else {"text": text} if name == "filter_help" else json.loads(text)
 
 
 @pytest.fixture(scope="module")
@@ -386,7 +375,7 @@ def test_mcp_handshake_and_tool_list(llm):
 def test_mcp_tools_answer(llm):
     c, pa, pb = llm
     got = c.call("open_capture", path=pa)
-    assert got["file"] == pa and got["flows"] == 4 and got["packets"] > 20 and got["start"].endswith("Z")
+    assert got["file"] == os.path.basename(pa) and got["flows"] == 4 and got["packets"] > 20 and got["start"].endswith("Z")
     assert {"app": "http", "flows": 1, "bytes": got["protocols"][0]["bytes"]} in got["protocols"] or got["protocols"]
     assert c.call("summary") == got and "login" in got["flags"]
 
@@ -400,13 +389,13 @@ def test_mcp_tools_answer(llm):
 
     convs = c.call("conversations", filter="ip:203.0.113.9", sort="port")
     assert convs["total"] == 2 and [x["port"] for x in convs["conversations"]] == [8080, 80]
-    assert convs["conversations"][1] == dict(convs["conversations"][1], client="10.0.0.5", server="203.0.113.9", flows=1,
-                                             filter="client:10.0.0.5 server:203.0.113.9 dport:80 proto:tcp")
-    assert c.call("flows", filter=convs["conversations"][0]["filter"])["total"] == 1
+    assert convs["conversations"][1] == dict(convs["conversations"][1], client="10.0.0.5", server="203.0.113.9", flows=1)
+    assert "filter" not in convs["conversations"][0]
+    assert c.call("flows", filter="client:%(client)s server:%(server)s dport:%(port)d" % convs["conversations"][0])["total"] == 1
 
     groups = c.call("group", by="server", sort="flows")
     assert groups["total"] == 3 and groups["groups"][0] == dict(groups["groups"][0], value="203.0.113.9", flows=2, clients=2)
-    assert c.call("group") == {"error": "missing argument: 'by'"}
+    assert c.call("group") == {"error": "missing argument: by"}
     line = c.call("timeline", filter="port:25", bins=10)
     assert sum(line["all_bytes"]) == got["bytes"] and 0 < sum(line["matching_bytes"]) < got["bytes"]
     assert "matching_bytes" not in c.call("timeline")
@@ -438,21 +427,20 @@ def test_mcp_tools_answer(llm):
     assert found["complete"] and found["items"][0]["fields"] == {"user": "axel", "password": "hunter2"} and found["items"][0]["server"] == "203.0.113.25"
     assert c.call("find_items", filter="port:80", kind="login")["items"] == []
 
-    # arguments outside what the schema allows are brought back inside it, or refused
     assert len(c.call("flows", limit=10 ** 9)["flows"]) == 4 and len(c.call("flows", limit=-3, offset=-9)["flows"]) == 1
     assert len(c.call("packet", frame=frame, max_bytes=10 ** 9)["hex"]) == 2 * pkt["captured"]
     assert "error" in c.call("flows", limit="many") and "error" in c.call("packets", flow="x") and "error" in c.call("group", by="nothing")
     assert c.rpc("tools/call", {"name": "flows", "arguments": [1]})["error"]["code"] == -32602
 
     help_ = c.call("filter_help")
-    assert "find:" in help_["text"] and "server" in help_["group_by"] and "http" in help_["apps"]
+    assert "find:" in help_["text"] and "ja4ssh" in help_["text"] and "kerberos" in help_["text"]
 
 
 def test_mcp_compares_two_captures(llm):
     c, pa, pb = llm
     assert "two captures" in c.call("shared")["error"] and "compare=true" in c.call("summary", capture="b")["error"]
-    assert c.call("open_capture", path=pb, compare=True)["file"] == pb
-    assert c.call("summary")["file"] == pa and c.call("summary", capture="b")["file"] == pb
+    assert c.call("open_capture", path=pb, compare=True)["file"] == os.path.basename(pb)
+    assert c.call("summary")["file"] == os.path.basename(pa) and c.call("summary", capture="b")["file"] == os.path.basename(pb)
     assert c.call("flows", capture="b", filter="find:implant")["flows"][0]["client"] == "10.9.9.9"
     got = c.call("shared", limit=200)
     assert got["by_kind"]["host"] == {"shared": 1, "in_a": 7, "in_b": 6} and got["total"] == len(got["shared"])
@@ -461,7 +449,7 @@ def test_mcp_compares_two_captures(llm):
     strings = c.call("shared", kind="string")["shared"]
     assert {"kind": "string", "value": "User-Agent: implant/1.0", "count_a": 1, "count_b": 1, "filter": 'text:"=User-Agent: implant/1.0"'} in strings
     assert "no such file" in c.call("open_capture", path="/nonexistent/x.pcap")["error"]
-    assert c.call("summary")["file"] == pa                                        # a failed open leaves what was open
+    assert c.call("summary")["file"] == os.path.basename(pa)
 
 
 def test_mcp_over_a_pipe(pair):
@@ -474,10 +462,13 @@ def test_mcp_over_a_pipe(pair):
     stdout = io.BytesIO()
     mcp.serve("python", None, pair[0].path, stdin, stdout)
     out = [json.loads(line) for line in stdout.getvalue().split(b"\n") if line]
-    assert stdout.getvalue().endswith(b"\n") and [m.get("id") for m in out] == [1, 2, "three", None, None, 4]
-    assert out[1]["result"]["structuredContent"]["flows"] == 4                    # the capture named on the command line
-    assert out[2]["result"]["structuredContent"]["flows"][0]["server_port"] == 25
-    assert out[3]["error"]["code"] == -32700 and out[4]["error"]["code"] == -32600 and out[5]["result"] == {}
+    out = [m for told in out for m in (told if isinstance(told, list) else [told])]
+    assert stdout.getvalue().endswith(b"\n") and sorted(map(str, (m.get("id") for m in out))) == ["1", "2", "4", "None", "None", "three"]
+    by_id = {m["id"]: m for m in out if m["id"] is not None}
+    told = [json.loads(by_id[i]["result"]["content"][0]["text"]) for i in (2, "three")]
+    assert told[0]["flows"] == 4
+    assert told[1]["flows"][0]["server_port"] == 25
+    assert [m["error"]["code"] for m in out if m["id"] is None] == [-32700, -32600] and by_id[4]["result"] == {}
 
 
 def test_every_term_of_the_help_is_a_filter(pair):
@@ -494,8 +485,180 @@ def test_every_term_of_the_help_is_a_filter(pair):
         assert term in mcp.FILTER_HELP, term
         a.match(term)
     for word in mcp.FILTER_HELP.split():
-        if word.startswith("is:"):
+        if word.startswith("is:") and word != "is:":
             a.match(word)
     for key in ("ja3", "ja3s", "ja4s", "ja4h", "ja4x", "ja4t", "ja4ts", "ja4ssh", "hassh", "hasshs", "fp", "src", "dst"):
         assert key + ":" in mcp.FILTER_HELP
         a.match(key + ":x" if key not in ("src", "dst") else key + ":10.0.0.1")
+
+
+EXPLODES = 're:"/(?<=x)(a+)+$/"'
+EXPLODES_IN_THE_CORE = 're:"/(a+)+$/"'
+
+
+def costly(w):
+    c = Conn(w, "10.0.0.5", "203.0.113.9", 40000, 80)
+    c.c2s(b"x" + b"a" * 60 + b"!")
+    c.close()
+
+
+def test_an_exploding_expression_leaves_the_rest_answering(tmp_path, monkeypatch):
+    s = build(tmp_path, "costly", costly)
+    monkeypatch.setattr(engine, "CACHE", str(tmp_path / "cache"))
+    app = App("python", None, str(tmp_path))
+    server, url = serve(app, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = url.split("/#")[0]
+    try:
+        call(base, "open", app.token, post={"path": s.path})
+        wait_ready(app, base)
+        answer = []
+        asked = threading.Thread(target=lambda: answer.append(call(base, "flows", app.token, q=EXPLODES, wait=1)), daemon=True)
+        asked.start()
+        time.sleep(0.3)
+        for name, more in (("status", {}), ("flows", {"q": "port:80"}), ("cancel", {"post": {}})):
+            began = time.monotonic()
+            assert call(base, name, app.token, **more)[0] == 200
+            assert time.monotonic() - began < 1, name
+        app.slots[0].searcher.stop()
+        asked.join(5)
+        assert answer == [(400, {"error": EXPLODES.replace('"', "") + ": stopped"})]
+    finally:
+        server.shutdown()
+
+
+def test_an_expression_that_takes_too_long_is_given_up(tmp_path, monkeypatch):
+    s = build(tmp_path, "costly", costly)
+    monkeypatch.setattr(content, "RX_SECONDS", 0.3)
+    for costs_too_much in (EXPLODES, EXPLODES_IN_THE_CORE):
+        began = time.monotonic()
+        said = ""
+        while not said and time.monotonic() - began < 20:
+            try:
+                s.match(costs_too_much)
+                said = "matched"
+            except Pending:
+                continue
+            except FilterError as exc:
+                said = str(exc)
+        assert said.endswith(": took too long"), costs_too_much
+    assert [port(s, i) for i in s.match(r're:"/x(a+)\1!/"')] == [80]
+
+    def never(*args, **kw):
+        raise AssertionError("searched again")
+
+    monkeypatch.setattr(engine, "search", never)
+    with pytest.raises(FilterError, match="took too long"):
+        s.match(EXPLODES)
+
+
+def test_a_cut_hit_list_says_so_and_keeps_every_flow(tmp_path, monkeypatch):
+    whole = build(tmp_path, "whole", first)
+    short = build(tmp_path, "short", first)
+    want = [port(whole, i) for i in whole.match("find:example")]
+    assert sorted(want) == [25, 80] and not whole.hits("find:example")["cut"]
+    real = engine.search
+    monkeypatch.setattr(engine, "search", lambda *args, **kw: real(*args, limit=1, **kw))
+    assert [port(short, i) for i in short.match("find:example")] == want
+    got = short.hits("find:example")
+    mail = [i for i in short.match("find:example") if port(short, i) == 25][0]
+    assert got["cut"] and got["total"] == 1 and got["rows"][0][4] != mail and short.marks("find:example", mail) == {}
+    monkeypatch.setattr(engine, "CACHE", str(tmp_path / "cache"))
+    llm = Client()
+    assert "error" not in llm.call("open_capture", path=short.path)
+    listed = llm.call("hits", filter="find:example")
+    assert listed["more_exist"] and listed["total"] == 1
+
+
+def test_both_engines_note_the_same_flows_past_the_limit(tmp_path):
+    if engine.core_path() is None:
+        pytest.skip("no core")
+    s = build(tmp_path, "twin", first)
+    spec = pattern.parse("find", "example")
+    by_python, by_core = str(tmp_path / "py.u32"), str(tmp_path / "rs.u32")
+    assert content.search(s.capture, s.store.folder, spec.alts, by_python, limit=1) == (1, True)
+    engine.search(s.capture, s.store.folder, spec, by_core, limit=1)
+    with open(by_python, "rb") as a, open(by_core, "rb") as b:
+        said = a.read()
+        assert said == b.read() and len(said) == 24
+    mail = [i for i in s.match("port:25")][0]
+    assert said[12:] == content.BEYOND.to_bytes(4, "little") + mail.to_bytes(4, "little") + bytes(4)
+
+
+def _rows_by_hand(s, q):
+    flows, rows = set(s.match(q)), set()
+    for spec in s.content_specs(q):
+        h = s.searcher.hits(spec)
+        for f in h.flows & flows:
+            for k in h.by_flow[f]:
+                rows.add((h.frame[k], h.off[k], h.what[k] & 0x7FFF, h.what[k] >> 15 & 1, f))
+    return [list(r) for r in sorted(rows)]
+
+
+def _seams(w):
+    for n, said in enumerate((b"xzaaab-aaaa", b"aaaaaaaaaaaa", b"no such pair", b"baab")):
+        c = Conn(w, "10.0.0.%d" % (5 + n), "203.0.113.9", 40000 + n, 7000 + n, t=1000.0 + n, mss=3)
+        c.c2s(said)
+        c.s2c(b"aa" + said)
+        c.close()
+
+
+def test_the_list_of_hits_is_read_a_page_at_a_time(tmp_path, monkeypatch):
+    s = build(tmp_path, "seams", _seams)
+    for q in ("hex:6161", "text:=aa", "find:aa", 're:"/a+/"', "hex:6161 port:7001", "hex:6161 -port:7001", "hex:6161 port:7002",
+              "(hex:6161 or text:=aaa)", "hex:6161 text:=ab", '(hex:"61 ??" or hex:"?? 61")', 'hex:"6? 61" (port:7000 or port:7003)'):
+        want = _rows_by_hand(s, q)
+        got = s.hits(q, 0, 1000)
+        assert got["rows"] == want and got["total"] == len(want), q
+        assert s.hits(q, 3, 4)["rows"] == want[3:7] and s.hits(q, len(want), 5)["rows"] == []
+    rows = s.hits("hex:6161 port:7000")["rows"]
+    lengths_at = {}
+    for frame, off, ln, earlier, _ in rows:
+        lengths_at.setdefault((frame, off), []).append((ln, earlier))
+    assert [(1, 1), (2, 0)] in lengths_at.values()
+    made = []
+    monkeypatch.setattr(search.Hits, "row", lambda h, k, make=search.Hits.row: made.append(k) or make(h, k))
+    page = s.hits("hex:6161 -port:7002", 2, 3)
+    assert page["total"] > 10 and len(page["rows"]) == len(made) == 3
+
+
+def test_hits_at_one_place_are_listed_once_and_in_order():
+    frame = [3, 3, 3, 5, 5, 5, 5, 9, 9, 9]
+    off = [7, 7, 8, 0, 0, 0, 2, 4, 4, 4]
+    what = [0x00004, 0x18002, 0x00004, 0x00003, 0x10003, 0x28001, 0x00003, 0x08005, 0x10002, 0x18005]
+    order = list(search._row_order(frame, off, what))
+    rows = [(frame[k], off[k], what[k] & 0x7FFF, what[k] >> 15 & 1) for k in order]
+    assert rows == sorted({(f, o, w & 0x7FFF, w >> 15 & 1) for f, o, w in zip(frame, off, what)}) and len(rows) == 8
+    assert search._row_order([1, 1, 2], [0, 4, 0], [2, 2, 2]) == range(3) and search._row_order([], [], []) == range(0)
+
+
+def _letters(w):
+    said = (b"PaSsWoRd=1 password PASSWORD passwor", b"aaaaa AaAa aAaAa", "p\0a\0s\0s\0w\0o\0r\0d\0".encode("latin-1") + b"Aa-1 aa-1 AA_1",
+            b"HTTP/1.1 http/1.1 Http/1.1", bytes(range(256)) * 2 + b"\xc3\x89-A \xc3\xa9-a \xc3\x89-a")
+    for n, payload in enumerate(said):
+        w.write(1000.0 + n, eth(ipv4(ip4("10.0.0.6"), ip4("198.51.100.7"), 17, udp(5000 + n, 4444, payload))))
+    c = Conn(w, "10.0.0.8", "203.0.113.9", 40002, 8080, t=1300.0, mss=5)
+    c.c2s(b"xxPASSwordyy-aaAAaa-http/1.1")
+    c.close()
+
+
+def test_plain_text_is_found_where_the_expression_finds_it(tmp_path, monkeypatch):
+    s = build(tmp_path, "letters", _letters)
+    terms = [("text", "password"), ("text", "aa"), ("text", "=aa"), ("text", "=AaAa"), ("text", "aa-1"), ("text", "http/1.1"),
+             ("text", "=HTTP/1.1"), ("find", "é-a"), ("hex", "61 61"), ("hex", "41 ?? 61"), ("find", "a"), ("b64", "password")]
+    assert content._literal(b"PASS-1", b"\xdf\xdf\xdf\xdf\xff\xff") == (b"pass-1", True)
+    assert content._literal(b"Pa\x00", b"\xff\xff\xff") == (b"Pa\x00", False)
+    for pat, mask in ((b"PA", b"\xdf\xff"), (b"\x00A", b"\xdf\xdf"), (b"pA", b"\xdf\xdf"), (b"A\x10", b"\xdf\xf0"), (b"AB", b"\xdf\x00")):
+        assert content._literal(pat, mask) is None
+    said = {}
+    for way in ("find", "expression"):
+        for kind, value in terms:
+            spec = pattern.parse(kind, value)
+            out = str(tmp_path / ("%s-%s.u32" % (way, spec.key)))
+            count, cut = content._search(s.capture, s.store.folder, spec.alts, out, None, None, content.MAX_HITS, ())
+            with open(out, "rb") as fh:
+                said.setdefault((kind, value), []).append((count, cut, fh.read()))
+        monkeypatch.setattr(content, "_literal", lambda pat, mask: None)
+    for term, (found, by_expression) in said.items():
+        assert found == by_expression, term
+    assert said[("text", "password")][0][0] == 5 and said[("text", "aa")][0][0] >= 8 and said[("text", "=AaAa")][0][0] == 2

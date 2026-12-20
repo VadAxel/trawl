@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
+import threading
 import webbrowser
 
 from . import engine
@@ -20,6 +22,19 @@ def _number(lo, hi):
             raise argparse.ArgumentTypeError("%d to %d" % (lo, hi))
         return v
     return check
+
+
+def _end_like_ctrl_c(names=("SIGTERM", "SIGHUP")):
+    """A signal that ends trawl ends it as Ctrl-C does, so that what it left in the cache for itself is removed."""
+    def end(*_):
+        raise KeyboardInterrupt
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for name in names:
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+            signal.signal(number, end)
 
 
 def _export(args):
@@ -44,7 +59,9 @@ def _export(args):
         session = open_session(store, args.pcap)
         session.reader = decode.PacketReader(plain, store.meta)
         session.capture = plain
-        while True:                                          # a search term reads the capture first
+        for line in session.summary()["warnings"]:
+            sys.stderr.write("trawl: %s\n" % line)
+        while True:
             try:
                 ids = session.match(args.filter, "time", False)
                 break
@@ -108,7 +125,11 @@ def main(argv=None):
         return 2
     if args.mcp:
         from . import mcp
-        mcp.serve(args.engine, args.max_flows, args.pcap, keylog=args.keylog)
+        _end_like_ctrl_c()
+        try:
+            mcp.serve(args.engine, args.max_flows, args.pcap, keylog=args.keylog)
+        except KeyboardInterrupt:
+            pass
         return 0
     from .server import App, serve
     app = App(args.engine, args.max_flows, args.dir or (os.path.dirname(os.path.abspath(args.pcap)) if args.pcap else None))
@@ -127,6 +148,7 @@ def main(argv=None):
             webbrowser.open(url)
         except Exception:
             pass
+    _end_like_ctrl_c()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

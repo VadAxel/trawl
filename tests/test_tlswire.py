@@ -20,7 +20,7 @@ from tests.test_streams import fetch
 from tests import test_tlsdec
 from tests.test_tlsdec import BIG, H2_CLIENT, H2_SERVER, REQUEST, connect
 
-pki = test_tlsdec.pki                                        # the fixture that makes the certificates
+pki = test_tlsdec.pki
 
 BEFORE = [(1, b"220 mail.example ESMTP\r\n"), (0, b"EHLO laptop\r\n"), (1, b"250-mail.example\r\n250 STARTTLS\r\n"),
           (0, b"STARTTLS\r\n"), (1, b"220 go ahead\r\n")]
@@ -58,7 +58,7 @@ def world(pki, tmp_path_factory):
     write(w, peers["mail"], "10.0.0.7", 25, 1200.0, BEFORE)
     write(w, peers["nokeys"], "10.0.0.8", 9443, 1300.0)
     w.close()
-    keylog = str(folder / "sslkeylog.log")                                 # all but the last session
+    keylog = str(folder / "sslkeylog.log")
     with open(keylog, "wb") as out:
         out.write(b"# SSL/TLS secrets log file\n")
         for name in ("web13", "web12", "mail"):
@@ -95,7 +95,7 @@ def test_without_keys_tls_stays_closed(web, world):
     st = call(base, "stream", app.token, flow=f)[1]
     assert "tls" not in st and bytes.fromhex(st["chunks"][0][1])[:1] == b"\x16"
     items = call(base, "items", app.token, flow=f)[1]["items"]
-    assert set(kinds(items)) == {"tls"} and not any(i["text"] == "decrypted" for i in items)       # TLS 1.3: not even a certificate
+    assert set(kinds(items)) == {"tls"} and not any(i["text"] == "decrypted" for i in items)
 
 
 def test_a_key_log_opens_the_sessions_it_has_keys_for(web, world):
@@ -103,7 +103,7 @@ def test_a_key_log_opens_the_sessions_it_has_keys_for(web, world):
     path, keylog, folder, peers = world
     assert {e["name"] for e in call(base, "ls", app.token, dir=str(folder))[1]["entries"]} >= {"c.pcap", "sslkeylog.log"}
     loads = app.loads
-    code, res = call(base, "open", app.token, post={"path": keylog})        # opened like a capture: taken as keys
+    code, res = call(base, "open", app.token, post={"path": keylog})
     assert code == 200 and res == {"ok": True, "keys": 3}
     st = call(base, "status", app.token)[1]
     assert st["summary"]["keys"] == 3 and st["summary"]["file"] == path and st["loads"] == loads and st["state"] == "ready"
@@ -130,9 +130,9 @@ def test_a_key_log_opens_the_sessions_it_has_keys_for(web, world):
         n = items.index(saved)
         assert fetch(base, app.token, "item", flow=f, n=n)[1] == BIG
         certs = [i for i in items if i["kind"] == "cert"]
-        assert len(certs) == 1 and certs[0]["text"] == "example.test"       # also for TLS 1.3, where it travels encrypted
+        assert len(certs) == 1 and certs[0]["text"] == "example.test"
 
-    f = flow(base, app.token, 9443)                                          # keys are there, but not for this one
+    f = flow(base, app.token, 9443)
     st = call(base, "stream", app.token, flow=f)[1]
     assert not st["tls"]["ok"] and st["tls"]["why"] == "no keys for this session" and bytes.fromhex(st["chunks"][0][1])[:1] == b"\x16"
     items = call(base, "items", app.token, flow=f)[1]["items"]
@@ -146,7 +146,7 @@ def test_a_session_that_turns_to_tls(web, world):
     before = call(base, "items", app.token, flow=f)[1]["items"]
     assert "login" not in kinds(before)
     assert call(base, "open", app.token, post={"path": keylog})[1]["keys"] == 3
-    items = call(base, "items", app.token, flow=f)[1]["items"]                # read again: the cache of items was dropped
+    items = call(base, "items", app.token, flow=f)[1]["items"]
     assert items[0]["text"] == "decrypted" and "login" in kinds(items)
     who = next(i for i in items if i["kind"] == "login")
     assert ["user", "axel"] in who["fields"] and ["password", "hunter2"] in who["fields"]
@@ -166,7 +166,7 @@ def test_a_dropped_key_log_and_the_command_line(web, world, tmp_path):
     assert st["state"] == "ready" and st["summary"]["file"] == path and st["summary"]["keys"] == 3
     assert call(base, "stream", app.token, flow=flow(base, app.token, 443))[1]["tls"]["ok"]
 
-    other = App("python", None, str(folder))                                 # --keylog: before any capture is open
+    other = App("python", None, str(folder))
     assert other.add_keys(keylog) == 0
     other.open(path)
     other.worker.join(20)
@@ -185,7 +185,7 @@ def test_keys_inside_a_pcapng(world, tmp_path):
     w.close()
     secrets = open(keylog, "rb").read()
     body = struct.pack("<II", 0x544C534B, len(secrets)) + secrets + bytes(-len(secrets) & 3)
-    with open(cap, "ab") as fh:                                              # a decryption secrets block, as Wireshark embeds it
+    with open(cap, "ab") as fh:
         fh.write(struct.pack("<II", 10, len(body) + 12) + body + struct.pack("<I", len(body) + 12))
     engine.CACHE = str(tmp_path / "cache")
     app = App("python")
@@ -199,7 +199,7 @@ def test_keys_inside_a_pcapng(world, tmp_path):
 
 def test_http2_items():
     class Ctx:
-        name, server = "", "127.0.0.1"
+        name, server, room = "", "127.0.0.1", extract.CAP
     items = extract.h2(tlsdec.h2_messages(H2_CLIENT, H2_SERVER), Ctx())
     texts = [(i["kind"], i["text"]) for i in items]
     assert texts[0] == ("http", "GET https://127.0.0.1:55520/index.html") and "200 " in items[0]["info"]
@@ -219,7 +219,7 @@ def test_mcp_with_a_key_log(world, tmp_path):
 
     def tool(name, **args):
         out = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})["result"]
-        return out["content"][0]["text"] if out["isError"] else out["structuredContent"]
+        return out["content"][0]["text"] if out["isError"] else json.loads(out["content"][0]["text"])
 
     assert "not a TLS key log" in tool("open_capture", path=path, keylog=path)
     got = tool("open_capture", path=path, keylog=keylog)
@@ -234,4 +234,4 @@ def test_mcp_with_a_key_log(world, tmp_path):
     out = io.BytesIO()
     lines = [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "summary", "arguments": {}}})]
     mcp.serve("python", None, path, io.BytesIO("\n".join(lines).encode() + b"\n"), out, keylog=keylog)
-    assert json.loads(out.getvalue())["result"]["structuredContent"]["tls_keys"] == 3
+    assert json.loads(json.loads(out.getvalue())["result"]["content"][0]["text"])["tls_keys"] == 3

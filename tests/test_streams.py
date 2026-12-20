@@ -28,7 +28,6 @@ def ping(w, t, a, b, n, size, back=None):
 
 
 def fill(w):
-    # three connections of one client to one web server, one to another port, and one the other way round
     for k in range(3):
         c = Conn(w, "10.0.0.5", "203.0.113.9", 40000 + k, 443, t=1000.0 + 10 * k)
         c.c2s(b"hello %d" % k)
@@ -37,35 +36,32 @@ def fill(w):
     c = Conn(w, "10.0.0.5", "203.0.113.9", 40010, 8443, t=1100.0)
     c.c2s(b"other port")
     c.close()
-    c = Conn(w, "203.0.113.9", "10.0.0.5", 50000, 443, t=1200.0)          # the server calls back: its own conversation
+    c = Conn(w, "203.0.113.9", "10.0.0.5", 50000, 443, t=1200.0)
     c.c2s(b"reverse")
     c.close()
 
-    # upload: two streams that together send over a megabyte out and get little back
     for k in range(2):
         c = Conn(w, "10.0.0.6", "198.51.100.50", 41000 + k, 443, t=2000.0 + 5 * k, mss=1400)
-        c.c2s(bytes(range(256)) * 2400)                                    # 614 kB
+        c.c2s(bytes(range(256)) * 2400)
         c.s2c(b"ok")
         c.close()
-    c = Conn(w, "10.0.0.6", "198.51.100.51", 41010, 443, t=2100.0, mss=1400)   # a download: not flagged
+    c = Conn(w, "10.0.0.6", "198.51.100.51", 41010, 443, t=2100.0, mss=1400)
     c.c2s(b"GET")
     c.s2c(bytes(range(256)) * 4800)
     c.close()
-    c = Conn(w, "198.51.100.60", "10.0.0.7", 42000, 80, t=2200.0, mss=1400)    # an outside client pulls from inside
+    c = Conn(w, "198.51.100.60", "10.0.0.7", 42000, 80, t=2200.0, mss=1400)
     c.c2s(b"GET /dump")
     c.s2c(bytes(range(256)) * 4800)
     c.close()
 
-    # dns: 24 long names under one domain, 24 short ones under another, 24 reverse lookups
     for k in range(24):
-        for n, name in enumerate(("%032x.t.evil.example" % (k * 7919 + 1), "www%d.normal.example" % k,
+        for n, name in enumerate(("%060x.t.evil.example" % (k * 7919 + 1), "www%d.normal.example" % k,
                                   ".".join("%x" % ((k + j) % 16) for j in range(32)) + ".ip6.arpa")):
             port = 30000 + 3 * k + n
             w.write(3000.0 + k + n * 0.1, eth(ipv4(ip4("10.0.0.8"), ip4("9.9.9.9"), 17, udp(port, 53, dns_query(name)))))
             w.write(3000.05 + k + n * 0.1, eth(ipv4(ip4("9.9.9.9"), ip4("10.0.0.8"), 17,
                                                     udp(53, port, dns_response(name, [ip4("192.0.2.1")])))))
 
-    # icmp: an ordinary ping, one that carries a lot, one whose answers are not echoes
     ping(w, 4000.0, "10.0.0.9", "192.0.2.10", 30, 56)
     ping(w, 4100.0, "10.0.0.9", "192.0.2.11", 25, 600)
     ping(w, 4200.0, "10.0.0.9", "192.0.2.12", 40, 60, back=400)
@@ -90,8 +86,8 @@ def test_a_row_is_a_stream_seen_from_who_opened_it(cap):
     s, _, _ = cap
     rows = s.flows("port:443 ip:203.0.113.9", "stream", False)["rows"]
     assert [r[0] for r in rows] == sorted(r[0] for r in rows) and len(rows) == 4
-    assert [(r[2], r[4], r[5]) for r in rows[:3]] == [("10.0.0.5", "203.0.113.9", 443)] * 3      # both directions, one row each
-    assert (rows[3][2], rows[3][4]) == ("203.0.113.9", "10.0.0.5")                                # it sent the SYN
+    assert [(r[2], r[4], r[5]) for r in rows[:3]] == [("10.0.0.5", "203.0.113.9", 443)] * 3
+    assert (rows[3][2], rows[3][4]) == ("203.0.113.9", "10.0.0.5")
     first = rows[0][0]
     assert [r[0] for r in s.flows("stream:%d,%d" % (first, rows[2][0]), "stream", False)["rows"]] == [first, rows[2][0]]
     assert s.match("stream:%d" % first) == s.match("flow:%d" % first)
@@ -137,7 +133,7 @@ def test_lenses_for_tunnels_and_uploads(cap):
     assert sorted(r[4] for r in s.flows("is:icmptun")["rows"]) == ["192.0.2.11", "192.0.2.12"]
     assert s.lens_counts["upload"] == 3 and s.lens_counts["dnstun"] == 24 and s.lens_counts["icmptun"] == 2
     assert s.lens_counts["frag"] == 0 and s.summary()["lenses"]["dnstun"] == 24
-    assert max(s.flags) < 1 << 20 and s.flows("is:upload")["rows"][0][24] & 262144
+    assert max(s.flags) < 1 << 24 and s.flows("is:upload")["rows"][0][24] & 262144
 
 
 def test_tunnel_ids_keep_streams_apart(tmp_path):
@@ -149,11 +145,11 @@ def test_tunnel_ids_keep_streams_apart(tmp_path):
     for k, vni in enumerate((5001, 5002, 5001)):
         w.write(1.0 + k, eth(ipv4(ip4("192.0.2.1"), ip4("192.0.2.2"), 17, vxlan(inner, vni))))
         w.write(1.5 + k, eth(ipv4(ip4("192.0.2.2"), ip4("192.0.2.1"), 17, vxlan(back, vni))))
-    w.write(9.0, inner)                                                    # and once outside any tunnel
+    w.write(9.0, inner)
     w.close()
     engine_py.scan(path, str(tmp_path / "out"))
     s = Session(Store(str(tmp_path / "out")), path)
-    assert s.n == 3 and sorted(s.pk) == [1, 2, 4]                          # one stream per tunnel id, both directions in it
+    assert s.n == 3 and sorted(s.pk) == [1, 2, 4]
     assert [s.pk[i] for i in s.match("tid:5001")] == [4] and [s.pk[i] for i in s.match("tid:5002")] == [2]
     assert len(s.match("tid:5001,5002")) == 2 and len(s.match("-tid:5001")) == 2 and s.match("tid:7") == s.match("tid:0")
     assert s.row(s.match("tid:5001")[0])[39] == 5002 and s.row(s.match("-is:tunnel")[0])[39] == 0
@@ -189,7 +185,6 @@ def test_packets_of_a_filter_as_a_capture(cap, tmp_path):
     assert struct.unpack_from("<I", data, 20)[0] == s.meta["linktypes"][0]
     out = tmp_path / "part.pcap"
     out.write_bytes(data)
-    # scanned again it is the same streams
     engine_py.scan(str(out), str(tmp_path / "again"))
     again = Session(Store(str(tmp_path / "again")), str(out))
     assert again.n == len(ids) and sorted(again.pk) == sorted(s.pk[i] for i in ids)
@@ -211,7 +206,7 @@ def test_several_link_types_are_saved_as_pcapng(tmp_path):
     store = Store(str(tmp_path / "out"))
     s = Session(store, path)
     s.reader = decode.PacketReader(path, store.meta)
-    s.meta["linktypes"] = [1, 101]                               # as if a second interface were raw IP
+    s.meta["linktypes"] = [1, 101]
     data = b"".join(export.pcap(s, s.reader, s.match("")))
     assert data[:4] == b"\x0a\x0d\x0d\x0a" and struct.unpack_from("<I", data, 8)[0] == 0x1A2B3C4D
     p, blocks = 0, []
@@ -252,7 +247,6 @@ def test_lists_as_csv_and_json(cap):
     hit = b"".join(export.csv(fields, rows)).decode().split("\r\n")
     assert hit[0].startswith("frame,time,client,server,offset") and len(hit) == 3 and ",reverse," in hit[1]
     assert json.loads(b"".join(export.as_json(("a",), []))) == []
-    # a cell from the network never starts a formula, and separators are quoted
     odd = b"".join(export.csv(("a", "b", "c", "d"), [["=cmd|x", '-1+1', 'say "hi", you', 5], ["@x", "", None, 1.5]])).decode()
     assert odd == 'a,b,c,d\r\n\'=cmd|x,\'-1+1,"say ""hi"", you",5\r\n\'@x,,,1.5\r\n'
 
@@ -290,7 +284,7 @@ def test_conversations_and_saving_over_http(web):
     assert head["Content-Disposition"] == 'attachment; filename="c-part.pcap"' and head["Transfer-Encoding"] == "chunked"
     assert head["X-Content-Type-Options"] == "nosniff" and head["Content-Type"] == "application/octet-stream"
     assert body == b"".join(export.pcap(s, s.reader, s.match("ip:203.0.113.9", "time", False)))
-    big = fetch(base, app.token, "export", kind="pcap", q="is:upload")[1]                # many pieces
+    big = fetch(base, app.token, "export", kind="pcap", q="is:upload")[1]
     assert len(big) > 2_000_000 and len(read_pcap(big)) == sum(s.pk[i] for i in s.match("is:upload"))
     head, body = fetch(base, app.token, "export", kind="csv", view="conv", q="", sort="streams", desc=1)
     assert head["Content-Disposition"] == 'attachment; filename="c-conv.csv"' and body.startswith(b"client,server,port,")
@@ -307,3 +301,21 @@ def test_conversations_and_saving_over_http(web):
     assert head["Content-Disposition"] == 'attachment; filename="stream-%d-client.bin"' % flow and body == bytes(range(256)) * 2400
     assert fetch(base, app.token, "raw", flow=flow, side=1)[1] == b"ok"
     assert call(base, "raw", app.token, flow=10 ** 9)[0] == 400
+
+
+def test_the_stream_of_a_ping_is_what_the_echoes_carried(tmp_path):
+    path = str(tmp_path / "c.pcap")
+    w = CaptureWriter(path)
+    for n in range(3):
+        echo = struct.pack(">HH", 7, n) + b"asked %d " % n
+        w.write(100.0 + n, eth(ipv4(ip4("10.0.0.9"), ip4("192.0.2.10"), 1, b"\x08\x00\x00\x00" + echo)))
+        w.write(100.1 + n, eth(ipv4(ip4("192.0.2.10"), ip4("10.0.0.9"), 1, b"\x00\x00\x00\x00" + echo.replace(b"asked", b"heard"))))
+    w.write(104.0, eth(ipv4(ip4("192.0.2.10"), ip4("10.0.0.9"), 1, b"\x03\x01\x00\x00" + bytes(4) + b"not an echo")))
+    w.close()
+    engine_py.scan(path, str(tmp_path / "out"))
+    store = Store(str(tmp_path / "out"))
+    s = Session(store, path)
+    got = decode.stream(s, decode.PacketReader(path, store.meta), s.match("proto:icmp")[0])
+    assert [(client, bytes.fromhex(body)) for client, body in got["chunks"]] == [
+        (n % 2 == 0, b"%s %d " % (b"heard" if n % 2 else b"asked", n // 2)) for n in range(6)]
+    assert got["bytes"] == 48 and not got["cut"]

@@ -17,12 +17,14 @@ BLOCK = 1 << 16
 FLOW_FIELDS = ("stream", "start", "client", "client_port", "server", "server_port", "name", "transport", "protocol",
                "country", "bytes_up", "bytes_down", "packets", "duration", "tls", "ja4", "ja3", "ja4s", "ja3s", "ja4h",
                "ja4x", "ja4t", "ja4ts", "ja4ssh", "flags", "beacon_period", "app", "tunnel", "vlan", "tunnel_client_side",
-               "tunnel_server_side", "client_country", "server_country", "hassh", "hasshs", "tunnel_id")
+               "tunnel_server_side", "client_country", "server_country", "hassh", "hasshs", "tunnel_id", "name_source",
+               "retr", "ending")
 _FLOW_AT = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34,
-            35, 36, 37, 38, 39)
+            35, 36, 37, 38, 39, 40, 43, 44)
+_NAME_SOURCES = ("", "own", "dns")
 CONV_FIELDS = ("client", "server", "port", "protocol", "name", "streams", "bytes_up", "bytes_down", "packets", "first",
                "last", "client_country", "server_country", "filter")
-GROUP_FIELDS = ("value", "streams", "bytes", "packets", "clients", "first", "last", "note", "country")
+GROUP_FIELDS = ("value", "streams", "bytes", "packets", "clients", "first", "last", "note", "country", "servers")
 HIT_FIELDS = ("frame", "time", "client", "server", "offset", "length", "continues", "before", "match", "after", "stream")
 SHARED_FIELDS = ("kind", "value", "count_a", "count_b", "filter")
 _TLS = {0x0300: "ssl3", 0x0301: "1.0", 0x0302: "1.1", 0x0303: "1.2", 0x0304: "1.3"}
@@ -40,6 +42,7 @@ def flow_row(row):
     out[14] = _TLS.get(row[14], "0x%04x" % row[14]) if row[14] else ""
     out[24] = " ".join(name for name, bit in FLAGS.items() if row[24] & bit)
     out[35] = row[39] - 1 if row[39] else ""
+    out[36] = _NAME_SOURCES[row[40]]
     return out
 
 
@@ -75,7 +78,7 @@ def pcap(session, reader, ids, cancel=None):
         part = frames[at:at + 4096]
         for off in store.offsets(part):
             ts, wlen, lt, data = reader.read(off)
-            if ts is None:                                   # a block without a time: the one before it
+            if ts is None:
                 ts = last
             last = ts
             sec = int(ts)

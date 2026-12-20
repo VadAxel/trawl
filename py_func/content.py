@@ -8,6 +8,8 @@ search   patterns are (bytes, mask) pairs: byte i matches when ``data[i] & mask[
          in one direction of a TCP flow.  Output: u32 triples (frame, offset, index << 16 | length),
          sorted.  For a match that began in earlier packets the triple names the packet it ends in:
          offset is where that payload starts, length what it holds of the match, with 0x8000 set.
+         Past the limit of hits only flows are noted: the file ends with one triple (0xFFFFFFFF, flow, 0)
+         for every flow that has a hit but none among the stored ones.
 
 digest   for every packet with a TCP or UDP payload, 64-bit keys (first 8 bytes of MD5) of
            payload  the payload (its length and first 4096 bytes), 24 bytes or longer
@@ -32,9 +34,14 @@ import itertools
 import json
 import os
 import re
+import signal
 import struct
+import subprocess
 import sys
+import threading
+import time
 from array import array
+from contextlib import suppress
 
 from . import engine_py, simsig
 from .engine_py import Cancelled
@@ -43,9 +50,13 @@ CHUNK = 1 << 22
 MAX_FRAME = 1 << 18
 MAX_HITS = 2_000_000
 MAX_PATTERN = 256
-SEAMS = 1 << 18                # flow directions whose last payload is remembered; then start over
-DISTINCT = 1 << 20             # keys per kind
-SIMS = 1 << 17                 # flows whose beginnings are being gathered; then the older half is closed as it is
+BEYOND = 0xFFFFFFFF
+RX_SECONDS = 30
+RX_PACKETS_A_SECOND_MORE = 20_000
+CHILDREN = 2
+SEAMS = 1 << 18
+DISTINCT = 1 << 20
+SIMS = 1 << 17
 KINDS = ("payload", "prefix", "head", "string", "shape")
 DIGEST_VERSION = 2
 _STRINGS = re.compile(rb"[\x20-\x7e]{8,}")
@@ -121,7 +132,7 @@ def frames(path, folder, meta):
                 p = at(off, 12 + take)
                 yield n, ifs[0] if ifs else 0, buf[p + 12:p + 12 + take], a
                 continue
-            if btype != 6:                                   # the old packet block
+            if btype != 6:
                 a, _, _, _, cap, wl = struct.unpack_from(e + "HHIIII", buf, p + 8)
             take = max(0, min(cap, blen - 32, MAX_FRAME))
             p = at(off, 28 + take)
@@ -141,21 +152,160 @@ def _regex(pat, mask):
     return re.compile(b"".join(parts), re.DOTALL)
 
 
+def _literal(pat, mask):
+    """What bytes.find can look for in place of the pattern -> (bytes, in the packet with its letters lowered);
+    None when the mask leaves open more than the case of letters."""
+    if mask.count(0xFF) == len(mask):
+        return pat, False
+    if all(m == 0xDF and 65 <= b <= 90 or m == 0xFF and not (65 <= b <= 90 or 97 <= b <= 122) for b, m in zip(pat, mask)):
+        return pat.lower(), True
+    return None
+
+
+class TooSlow(ValueError):
+    pass
+
+
+_places = threading.BoundedSemaphore(CHILDREN)
+
+
 def search(path, folder, patterns, out, progress=None, cancel=None, limit=MAX_HITS, regexes=()):
     """Find ``patterns`` [(bytes, mask), ...] and write the hits to ``out``.  -> (hits, cut short)
 
     ``regexes`` are compiled expressions searched per packet (Python only); their index follows the patterns'.
+    With them the search runs in a process of its own, ended on ``cancel`` or when its time is up (TooSlow).
     """
+    if regexes:
+        return _apart(path, folder, patterns, out, progress, cancel, limit, regexes)
+    return _search(path, folder, patterns, out, progress, cancel, limit, ())
+
+
+def _apart(path, folder, patterns, out, progress, cancel, limit, regexes):
+    """search() in a child process that can be ended whatever an expression costs; CHILDREN of them at a time."""
+    folder = os.path.abspath(folder)
+    seconds = RX_SECONDS + os.path.getsize(os.path.join(folder, "pkt_flow.u32")) / 4 / RX_PACKETS_A_SECOND_MORE
+    job = {"path": os.path.abspath(path), "folder": folder, "out": os.path.abspath(out), "limit": limit,
+           "seconds": seconds, "parent": os.getpid(), "regexes": [[r.pattern.hex(), r.flags] for r in regexes],
+           "patterns": [[bytes(p).hex(), bytes(m).hex()] for p, m in patterns]}
+    while not _places.acquire(timeout=0.05):
+        if cancel is not None and cancel():
+            raise Cancelled()
+    try:
+        said, ended = _child(job, seconds, progress, cancel)
+    finally:
+        _places.release()
+    if "OK" not in said:
+        raise TooSlow("took too long") if ended < 0 else ValueError(said.get("ERR") or "search failed")
+    hits, cut = said["OK"].split()
+    return int(hits), cut == "1"
+
+
+def _child(job, seconds, progress, cancel):
+    """Run the job in a process that is gone when this returns.  -> (what it said, how it ended)"""
+    package = os.path.dirname(os.path.abspath(__file__))
+    proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", _CHILD, package, __package__], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    said = {}
+    relay = threading.Thread(target=_relay, args=(proc.stdout, progress, said), daemon=True)
+    relay.start()
+    until = time.monotonic() + seconds
+    try:
+        with suppress(OSError):
+            proc.stdin.write(json.dumps(job) + "\n")
+            proc.stdin.flush()
+        while True:
+            try:
+                proc.wait(0.05)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if cancel is not None and cancel():
+                raise Cancelled()
+            if time.monotonic() > until:
+                raise TooSlow("took too long")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        relay.join()
+        proc.stdout.close()
+        with suppress(OSError):
+            proc.stdin.close()
+    return said, proc.returncode
+
+
+_CHILD = """
+import sys
+from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
+folder, name = sys.argv[1:]
+package = spec_from_file_location(name, folder + "/__init__.py", submodule_search_locations=[folder])
+sys.modules[name] = module_from_spec(package)
+package.loader.exec_module(sys.modules[name])
+import_module(name + ".content")._serve()
+"""
+
+
+def _relay(lines, progress, said):
+    """What the child says: P lines go to ``progress``, the last OK or ERR line is kept."""
+    for line in lines:
+        word, _, rest = line.strip().partition(" ")
+        if word == "P" and progress is not None:
+            progress(*[int(x) for x in rest.split()])
+        elif word in ("OK", "ERR"):
+            said[word] = rest
+
+
+def _end_with(parent):
+    """The child leaves within a second of its parent, also in the middle of one costly match."""
+    def look(*_):
+        if os.getppid() != parent:
+            os._exit(1)
+
+    if hasattr(signal, "setitimer"):
+        signal.signal(signal.SIGPROF, look)
+        signal.setitimer(signal.ITIMER_PROF, 0.2, 0.2)
+    else:
+        threading.Thread(target=lambda: sys.stdin.read() or os._exit(1), daemon=True).start()
+
+
+def _serve():
+    """The child of _apart: the job comes as a line on stdin, progress and the outcome go to stdout."""
+    job = json.loads(sys.stdin.readline())
+    _end_with(job["parent"])
+    if hasattr(signal, "alarm"):
+        signal.alarm(int(job["seconds"]) + 2)
+
+    def say(word, *numbers):
+        sys.stdout.write("%s %s\n" % (word, " ".join(str(int(v)) for v in numbers)))
+        sys.stdout.flush()
+
+    try:
+        hits, cut = _search(job["path"], job["folder"], [(bytes.fromhex(p), bytes.fromhex(m)) for p, m in job["patterns"]],
+                            job["out"], lambda *numbers: say("P", *numbers), None, job["limit"],
+                            [re.compile(bytes.fromhex(p), flags) for p, flags in job["regexes"]])
+    except (OSError, ValueError, KeyError, re.error) as exc:
+        sys.stdout.write("ERR %s\n" % (str(exc) or "search failed").splitlines()[0])
+        raise SystemExit(1)
+    say("OK", hits, cut)
+
+
+def _search(path, folder, patterns, out, progress, cancel, limit, regexes):
     with open(os.path.join(folder, "meta.json"), "r", encoding="utf-8") as fh:
         meta = json.load(fh)
     flow_of = _array(os.path.join(folder, "pkt_flow.u32"), "I")
     total = len(flow_of)
+    beyond = bytearray(meta["flows"])
     rx = [_regex(bytes(p), bytes(m)) for p, m in patterns]
     lens = [len(p) for p, _ in patterns]
     if not all(1 <= n <= MAX_PATTERN for n in lens):
         raise ValueError("pattern length")
     tail_n = max(lens) - 1 if lens else 0
-    extra = [(len(rx) + i, r) for i, r in enumerate(regexes)]
+    literal = [_literal(bytes(p), bytes(m)) for p, m in patterns]
+    needles = [(idx, lens[idx]) + one for idx, one in enumerate(literal) if one is not None]
+    lowered = any(low for _, _, _, low in needles)
+    extra = [(idx, r, lens[idx]) for idx, r in enumerate(rx) if literal[idx] is None]
+    extra += [(len(rx) + i, r, None) for i, r in enumerate(regexes)]
     sc = engine_py.Scanner(16)
     seams = {}
     rec = array("I")
@@ -166,13 +316,21 @@ def search(path, folder, patterns, out, progress=None, cancel=None, limit=MAX_HI
                 raise Cancelled()
             if progress is not None:
                 progress(n, total, len(rec) // 3)
-        for idx, r in enumerate(rx):
-            for m in r.finditer(data):
-                rec.extend((n, m.start(), (idx << 16) | lens[idx]))
-        for idx, r in extra:
+        if cut:
+            if beyond[flow_of[n]]:
+                continue
+            kept = len(rec)
+        low = data.lower() if lowered else data
+        for idx, size, needle, in_low in needles:
+            hay = low if in_low else data
+            at = hay.find(needle)
+            while at >= 0:
+                rec.extend((n, at, (idx << 16) | size))
+                at = hay.find(needle, at + size)
+        for idx, r, size in extra:
             for m in r.finditer(data):
                 if m.end() > m.start():
-                    rec.extend((n, m.start(), (idx << 16) | min(m.end() - m.start(), 0x7FFF)))
+                    rec.extend((n, m.start(), (idx << 16) | (size or min(m.end() - m.start(), 0x7FFF))))
         if tail_n:
             hit = sc.dissect(data, 0, len(data), lt, len(data) < wlen)
             sc.x = None
@@ -182,7 +340,7 @@ def search(path, folder, patterns, out, progress=None, cancel=None, limit=MAX_HI
                 if l4 + 20 <= pay < pend:
                     key = (flow_of[n] << 1) | (0 if hit[2] + hit[4] <= hit[3] + hit[5] else 1)
                     last = bytes(data[max(pay, pend - tail_n):pend])
-                    prev = seams.get(key)                    # the end of what this direction sent so far
+                    prev = seams.get(key)
                     if prev is None:
                         if len(seams) >= SEAMS:
                             seams.clear()
@@ -194,16 +352,24 @@ def search(path, folder, patterns, out, progress=None, cancel=None, limit=MAX_HI
                             if not t:
                                 continue
                             m = r.search(prev[len(prev) - t:] + data[pay:min(pend, pay + size - 1)])
-                            if m is not None:                # it can only lie across the seam
+                            if m is not None:
                                 rec.extend((n, pay, (idx << 16) | 0x8000 | (m.start() + size - t)))
                         seams[key] = (prev + last)[-tail_n:]
-        if len(rec) >= 3 * limit:
+        if cut:
+            if len(rec) > kept:
+                del rec[kept:]
+                beyond[flow_of[n]] = 2
+        elif len(rec) >= 3 * limit:
             cut = True
-            break
+            for i in range(0, len(rec), 3):
+                beyond[flow_of[rec[i]]] = 1
     keys = sorted({(rec[i] << 64) | (rec[i + 1] << 32) | rec[i + 2] for i in range(0, len(rec), 3)})
     flat = array("I")
     for k in keys:
         flat.extend((k >> 64, (k >> 32) & 0xFFFFFFFF, k & 0xFFFFFFFF))
+    for f in range(len(beyond) if cut else 0):
+        if beyond[f] == 2:
+            flat.extend((BEYOND, f, 0))
     _dump(out, flat)
     if progress is not None:
         progress(total, total, len(keys))
@@ -223,16 +389,15 @@ def digest(path, folder, progress=None, cancel=None):
     flows = meta["flows"]
     tables = {kind: {} for kind in KINDS}
     full = set()
-    spoke = bytearray(2 * flows)                 # this direction of the flow: 1 it has sent a payload,
-    #                                              2 nothing more of it goes into the flow's signature
+    spoke = bytearray(2 * flows)
     ends = [_array(os.path.join(folder, name), code) for name, code in (("a.u32", "I"), ("ap.u16", "H"), ("b.u32", "I"), ("bp.u16", "H"))]
     with open(os.path.join(folder, "ips.bin"), "rb") as fh:
         ips = fh.read()
-    known = ends[0]                              # 0: a flow without addresses
+    known = ends[0]
     sims = bytearray(simsig.BINS * flows)
-    gather = {}                                  # flow -> what its lower and its higher end sent first, so far
+    gather = {}
     window = simsig.WINDOW
-    first = bytearray(flows)                     # who sent the first payload (1 or 2)
+    first = bytearray(flows)
     count = bytearray(flows)
     sizes = array("H", bytes(16 * flows))
     sides = bytearray(8 * flows)
@@ -254,7 +419,7 @@ def digest(path, folder, progress=None, cancel=None):
         spoke[2 * f] |= 2
         spoke[2 * f + 1] |= 2
         if known[f]:
-            a, ap, b, bp = (col[f] for col in ends)      # the client is the lower end, or the higher one
+            a, ap, b, bp = (col[f] for col in ends)
             if ips[17 * a + 1:17 * a + 17] + ap.to_bytes(2, "big") > ips[17 * b + 1:17 * b + 17] + bp.to_bytes(2, "big"):
                 low, high = high, low
         sims[simsig.BINS * f:simsig.BINS * (f + 1)] = simsig.signature(low, high)
@@ -282,7 +447,7 @@ def digest(path, folder, progress=None, cancel=None):
         f = flow_of[n]
         d = 0 if src + sport <= dst + dport else 1
         body = bytes(data[pay:pend])
-        one = body[:1]                                       # filler: the same byte all the way
+        one = body[:1]
         if size >= 24:
             part = body[:4096]
             if part.count(one) != len(part):
@@ -295,7 +460,7 @@ def digest(path, folder, progress=None, cancel=None):
             if size >= 8 and body.count(one, 0, ln) != ln:
                 add("head", _h8(body[:ln]), n, pay, ln)
         k = 0
-        for m in _STRINGS.finditer(body):                    # the first 32 runs count, filler or not
+        for m in _STRINGS.finditer(body):
             ln = min(m.end() - m.start(), 64)
             run = body[m.start():m.start() + ln]
             if run.count(run[:1]) != ln:

@@ -94,7 +94,7 @@ def test_real_handshakes(tmp_path, certs):
     s, reader = opened(path, tmp_path)
     rows = sorted((s.row(i) for i in range(s.n)), key=lambda r: r[1])
     assert [r[14] for r in rows] == [0x0303, 0x0303, 0x0304] and [r[6] for r in rows] == ["rsa.example.se", "ec.example.se", "ec.example.se"]
-    assert [bool(r[24] & 16384) for r in rows] == [True, True, False]              # self-signed; TLS 1.3 hides it
+    assert [bool(r[24] & 16384) for r in rows] == [True, True, False]
     for r, (version, name, port) in zip(rows, cases):
         items, _ = extract.items(s, reader, r[0])
         got = by_kind(items, "cert")
@@ -103,7 +103,7 @@ def test_real_handshakes(tmp_path, certs):
             continue
         der = ssl.PEM_cert_to_DER_cert(open(certs[name][0]).read())
         assert dict(got[0]["fields"])["sha256"] == hashlib.sha256(der).hexdigest() and got[0]["data"] == x509.pem(der)
-        assert "expired" in got[0]["info"]                                           # the capture is dated 2030
+        assert "expired" in got[0]["info"]
     if not os.path.exists(TSHARK):
         return
     fields = ["ip.src", "ip.dst", "tls.handshake.type", "tls.handshake.ja3", "tls.handshake.ja3s", "tls.handshake.ja4"]

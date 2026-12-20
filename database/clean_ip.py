@@ -38,8 +38,7 @@ def clean(lines):
 
 def main(argv):
     path = argv[1] if len(argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "badip.txt")
-    path = os.path.realpath(path)              # a symlinked list is cleaned where it really lives
-    # surrogateescape: bytes that are not UTF-8 (a Latin-1 comment, say) are written back unchanged
+    path = os.path.realpath(path)
     with open(path, "r", encoding="utf-8", errors="surrogateescape") as fh:
         kept, duplicates, invalid = clean(fh)
     if not duplicates and not invalid:
@@ -49,7 +48,7 @@ def main(argv):
     with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
         fh.write("\n".join(kept) + "\n")
     shutil.copymode(path, tmp)
-    os.replace(tmp, path)                      # never leaves a half-written list behind
+    os.replace(tmp, path)
     print("%s: removed %d duplicates and %d invalid lines, kept %d." % (path, duplicates, invalid, len(kept)))
     return 0
 

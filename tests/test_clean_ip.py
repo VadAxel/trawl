@@ -14,7 +14,7 @@ def test_removes_duplicates_and_junk(tmp_path, capsys):
     path = tmp_path / "list.txt"
     path.write_bytes(b"# caf\xe9 list\n1.2.3.4\n1.2.3.4\n5.6.7.8 # note \xff\nnot an ip\n\n10.0.0.0/8\n010.0.0.0/8\n2001:db8::1\n2001:DB8::1\n")
     assert clean_ip.main(["x", str(path)]) == 0
-    assert path.read_bytes() == b"# caf\xe9 list\n1.2.3.4\n5.6.7.8 # note \xff\n\n10.0.0.0/8\n2001:db8::1\n"   # bytes survive
+    assert path.read_bytes() == b"# caf\xe9 list\n1.2.3.4\n5.6.7.8 # note \xff\n\n10.0.0.0/8\n2001:db8::1\n"
     assert "removed 2 duplicates and 2 invalid" in capsys.readouterr().out
     assert clean_ip.main(["x", str(path)]) == 0 and "already clean" in capsys.readouterr().out
     assert not os.path.exists(str(path) + ".tmp")

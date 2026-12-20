@@ -30,9 +30,7 @@ def test_signature_grades_likeness():
                                                b"HTTP/1.1 404 Not Found\r\nServer: Apache\r\n\r\n")) for i in range(200)]
     noise = [simsig.alike(base, simsig.signature(bytes(rnd.randrange(256) for _ in range(128)), b"")) for _ in range(200)]
     assert sum(1 for v in close if v >= simsig.NEAR) >= 190 and max(far) < simsig.NEAR - 6 and max(noise) <= 3
-    # the side that spoke matters, order of the two does not exist: client and server bytes are told apart
     assert simsig.alike(simsig.signature(RESP, b""), simsig.signature(b"", RESP)) <= 3
-    # too little, or filler, is no signature; only the first WINDOW bytes of each side count
     for a, b in ((b"", b""), (b"short", b""), (bytes(200), bytes(200)), (b"\xff" * 64, b"abc")):
         assert simsig.signature(a, b) == simsig.NONE
     assert simsig.signature(b"0123456789abcdefghijklmnopqrstuvwxyz", b"") != simsig.NONE
@@ -52,7 +50,7 @@ def test_near_finds_what_comparing_everything_finds():
         assert {s: set(v) for s, v in got.items()} == {s: v for s, v in brute.items() if v}
     assert simsig.near([simsig.NONE], [simsig.NONE]) == {}
     some = sorted(a)[0]
-    few = simsig.near([some], a, most=1)                                   # bounded work, never a wrong pair
+    few = simsig.near([some], a, most=1)
     assert not few or (len(few[some]) == 1 and simsig.alike(some, few[some][0]) >= simsig.NEAR)
 
 
@@ -74,7 +72,7 @@ def signed(s):
     """Signatures straight from the reassembled streams: what the digest pass must have written."""
     want = b"".join(simsig.signature(*extract.read(s, s.reader, i, 4 * simsig.WINDOW).data) for i in range(s.n))
     have = s.store.sims()
-    if have:                                                 # the engine wrote them: they must be these
+    if have:
         assert have == want
     else:
         with open(os.path.join(s.store.folder, "d_sim.u8"), "wb") as fh:
@@ -99,7 +97,7 @@ def pair(tmp_path_factory):
             talk(w, "10.0.0.5", "203.0.113.9", 80, 1000.0 + 10 * k, req("/api/v1/status?id=%d" % ident), RESP)
         talk(w, "10.0.0.6", "203.0.113.9", 80, 1100.0, req("/exactly/the/same"), RESP)
         talk(w, "10.0.0.7", "198.51.100.7", 4444, 1200.0, bytes(range(40, 200)), bytes(range(200, 40, -1)))
-        talk(w, "10.0.0.8", "198.51.100.8", 9000, 1300.0, b"hi", b"yo")                # too little to go by
+        talk(w, "10.0.0.8", "198.51.100.8", 9000, 1300.0, b"hi", b"yo")
 
     def second(w):
         for k, ident in enumerate((555555, 100009)):
@@ -118,11 +116,11 @@ def pair(tmp_path_factory):
 def test_sim_filter(pair):
     a, b = pair
     index = a.sims()
-    assert sum(len(v) for v in index.values()) == a.n - 1                  # all but the one with two bytes each way
+    assert sum(len(v) for v in index.values()) == a.n - 1
     one = next(sig for sig, ids in index.items() if a.store.bp[ids[0]] == 80 and a.store.a[ids[0]] == a.store.a[0])
     term = "sim:" + one.hex()
-    assert sorted(a.store.t0[i] for i in a.match(term)) == [a.store.t0[i] for i in range(3)]      # the three status calls
-    assert len(b.match(term)) == 2 and {b.store.bp[i] for i in b.match(term)} == {8080}           # the same in the other capture
+    assert sorted(a.store.t0[i] for i in a.match(term)) == [a.store.t0[i] for i in range(3)]
+    assert len(b.match(term)) == 2 and {b.store.bp[i] for i in b.match(term)} == {8080}
     assert a.match(term + " -" + term) == [] or len(a.match(term + " -" + term)) == 0
     assert len(a.match("-" + term)) == a.n - 3
     for bad in ("sim:xyz", "sim:00", "sim:" + "g" * 64):
@@ -136,12 +134,11 @@ def test_similar_rows_in_the_comparison(pair):
     sh = compare.Shared(a, b, block=True)
     assert "similar" in compare.KINDS and sh.score["similar"][1:] == [len(a.sims()), len(b.sims())]
     rows = sh.page(kind="similar", limit=100)["rows"]
-    assert len(rows) == 1                                                  # one row for the three alike in a
+    assert len(rows) == 1
     kind, value, count_a, count_b, term = rows[0]
     assert (kind, count_a, count_b) == ("similar", 3, 2) and value.startswith("GET /api/v1/status?id=") and term.startswith("sim:")
     assert len(a.match(term)) == 3 and len(b.match(term)) == 2
-    # what is byte for byte the same is listed as that, not as alike
     same = [r for r in sh.page(limit=1000)["rows"] if r[0] == "string" and r[1] == "GET /exactly/the/same HTTP/1.1"]
     assert same and not any("exactly" in r[1] for r in rows)
-    assert sh.score["similar"][0] >= 4                                     # three alike plus the identical one
-    assert sh.page(limit=1000)["rows"][-1][0] == "similar"                 # after the other kinds
+    assert sh.score["similar"][0] >= 4
+    assert sh.page(limit=1000)["rows"][-1][0] == "similar"

@@ -14,14 +14,14 @@ This file is the reference for the digest pass of both engines (they write d_sim
 
 from __future__ import annotations
 
-WINDOW = 128                   # bytes of each direction that count
+WINDOW = 128
 BINS = 32
-NEAR = 27                      # equal bins from which two beginnings are called alike (about five sixths shared)
-LEAST = 32                     # pieces below which there is no signature
+NEAR = 27
+LEAST = 32
 NONE = bytes(BINS)
 _M = (1 << 64) - 1
 _LOW = (1 << 59) - 1
-_BANDS = ((0, 5), (5, 10), (10, 15), (15, 20), (20, 26), (26, 32))     # six: with five bins different, one still agrees
+_BANDS = ((0, 5), (5, 10), (10, 15), (15, 20), (20, 26), (26, 32))
 
 
 def _filler(data):
@@ -48,7 +48,7 @@ def signature(client, server):
     out = bytearray(BINS)
     for b in range(BINS):
         j = b
-        while mins[j] == _M:                                  # an empty bin borrows from the next one that is not
+        while mins[j] == _M:
             j = (j + 1) & (BINS - 1)
         out[b] = mins[j] % 255 + 1
     return bytes(out)

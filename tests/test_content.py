@@ -19,6 +19,27 @@ def alts(kind, value):
     return parse(kind, value).alts
 
 
+def found(pat, mask, data):
+    return any(all(data[at + i] & m == b for i, (b, m) in enumerate(zip(pat, mask))) for at in range(len(data) - len(pat) + 1))
+
+
+def test_base64_edges_are_exact():
+    for word in (b"key", b"pass", b"admin", b"hunter2"):
+        got = alts("b64", word.decode())
+        assert len(got) <= 64
+        for lead in (b"", b"\x00", b"\xff", b"\x00\xff", b"\xff\x00"):
+            for tail in (b"\x00\x00\x00", b"\xff\xff\xff"):
+                assert any(found(p, m, base64.b64encode(lead + word + tail)) for p, m in got), (word, lead, tail)
+                for other in range(256):
+                    first = base64.b64encode(lead + bytes((other,)) + word[1:] + tail)
+                    last = base64.b64encode(lead + word[:-1] + bytes((other,)) + tail)
+                    for enc, same in ((first, other == word[0]), (last, other == word[-1])):
+                        assert any(found(p, m, enc) for p, m in got) == same, (word, lead, tail, other)
+    for short in ("a", "ab"):
+        with pytest.raises(PatternError):
+            parse("b64", short)
+
+
 def test_hex_in_every_notation():
     want = [(b"\xde\xad\xbe\xef", FF * 4)]
     for v in ("de ad be ef", "deadbeef", "DEADBEEF", "0xdeadbeef", "0xDE 0xAD 0xBE 0xEF", "de:ad:be:ef", "de-ad-be-ef",
@@ -45,12 +66,12 @@ def test_text_bits_base64_regex():
     for bad in ("1101", "2222 2222", "xxxxxxxx"):
         with pytest.raises(PatternError):
             parse("bits", bad)
-    for word in (b"secret", b"hunter2", b"a much longer passphrase"):
-        got = [p for p, _ in alts("b64", word.decode())]
+    for word in (b"key", b"secret", b"hunter2", b"a much longer passphrase"):
+        got = alts("b64", word.decode())
         for lead in (b"", b"x", b"xy"):
             for tail in (b"", b"z", b"zz", b"zzz"):
                 enc = base64.b64encode(lead + word + tail)
-                assert any(p in enc for p in got), (word, lead, tail)
+                assert any(found(p, m, enc) for p, m in got), (word, lead, tail)
     rx = parse("re", r"/pass(word)?=\w+/i").regex
     assert rx.search(b"x PASSWORD=abc") and not rx.search(b"pass =")
     assert parse("re", r"\xff\xfb.").regex.search(b"\x00\xff\xfb\x18")
@@ -62,7 +83,7 @@ def test_text_bits_base64_regex():
 def test_find_takes_a_guess():
     assert (b"\xde\xad\xbe\xef", FF * 4) in alts("find", "deadbeef") and alts("find", "deadbeef")[0][0] == b"DEADBEEF"
     assert (b"\xde\xad", FF * 2) in alts("find", "de ad") and (b"\x16\x03\x01", FF * 3) in alts("find", "16:03:01")
-    assert len(alts("find", "login failed")) == 2 and len(alts("find", "added")) == 2          # text only
+    assert len(alts("find", "login failed")) == 2 and len(alts("find", "added")) == 2
     assert alts("find", "=Exact") == [(b"Exact", FF * 5)]
     assert (b"\xde\xad", FF * 2) in alts("find", "0b1101111010101101")
     assert parse("find", "/ab+c/").regex is not None
@@ -95,15 +116,14 @@ def test_search_inside_packets(tmp_path):
     pats = alts("text", "password") + alts("hex", "de ?? be ef") + alts("text", "aa") + alts("text", "pass")
     hits, cut, store, _ = searched(tmp_path, build, pats, regexes=[parse("re", r"/hel+o/").regex])
     assert not cut
-    pay = 42                                                 # Ethernet + IPv4 + UDP
-    assert (0, pay + 6, 0, 8, False) in hits                 # PassWord, any case
-    assert (1, pay + 4, 2, 4, False) in hits                 # de ad be ef through the wildcard
-    assert [(h[0], h[1]) for h in hits if h[2] == 3] == [(1, pay), (1, pay + 2), (1, pay + 8), (1, pay + 10)]     # aa: side by side, no overlap
-    assert (3, pay, 6, 8, False) in hits                     # "pass" as UTF-16
-    assert [(h[0], h[1], h[3]) for h in hits if h[2] == 7] == [(0, pay, 5), (0, pay + 17, 5)]     # the regex
+    pay = 42
+    assert (0, pay + 6, 0, 8, False) in hits
+    assert (1, pay + 4, 2, 4, False) in hits
+    assert [(h[0], h[1]) for h in hits if h[2] == 3] == [(1, pay), (1, pay + 2), (1, pay + 8), (1, pay + 10)]
+    assert (3, pay, 6, 8, False) in hits
+    assert [(h[0], h[1], h[3]) for h in hits if h[2] == 7] == [(0, pay, 5), (0, pay + 17, 5)]
     assert (0, pay + 6, 5, 4, False) in hits and not [h for h in hits if h[0] == 2]
     assert hits == sorted(hits)
-    # the address 10.0.0.5 as bytes sits in the IP header: the whole frame is searched
     hits, _, _, _ = searched(tmp_path, build, alts("hex", "0a 00 00 05"))
     assert [(h[0], h[1]) for h in hits] == [(3, 30)]
 
@@ -113,13 +133,13 @@ def test_search_across_packets(tmp_path):
 
     def build(w):
         c = Conn(w, "10.0.0.5", "203.0.113.9", 40000, 80, mss=40)
-        c.c2s(b"0123456789" + b"abcde" + secret[:5])          # the packet ends inside the secret
+        c.c2s(b"0123456789" + b"abcde" + secret[:5])
         c.c2s(secret[5:] + b"tail")
-        c.s2c(b"other side " + secret[:4])                    # the other direction must not join in
+        c.s2c(b"other side " + secret[:4])
         c.c2s(secret[4:])
         c.close()
         d = Conn(w, "10.0.0.6", "203.0.113.9", 40001, 80, t=2000.0, mss=3)
-        d.c2s(b"xx" + secret + b"yy")                         # three bytes a packet, as typed on a terminal
+        d.c2s(b"xx" + secret + b"yy")
         d.close()
         e = Conn(w, "10.0.0.7", "203.0.113.9", 40002, 80, t=3000.0, mss=40)
         e.c2s(b"whole " + secret + b" here")
@@ -130,7 +150,7 @@ def test_search_across_packets(tmp_path):
     split = [h for h in hits if h[4]]
     assert len(whole) == 1 and whole[0][3] == len(secret) and len(split) == 2
     reader = __import__("py_func.decode", fromlist=["x"]).PacketReader(path, store.meta)
-    for (frame, off, _, n, _), want in zip(split, (secret[5:], b"AD")):                # what the last packet holds of it
+    for (frame, off, _, n, _), want in zip(split, (secret[5:], b"AD")):
         assert bytes(reader.read(store.offsets([frame])[0])[3][off:off + n]) == want
     flows = sorted({content._array(os.path.join(store.folder, "pkt_flow.u32"), "I")[h[0]] for h in hits})
     assert len(flows) == 3
@@ -164,7 +184,7 @@ def digested(tmp_path, build, fmt="pcap"):
 
 
 def test_digest(tmp_path):
-    beacon = b"\x01\x02\x03\x04" * 8                                         # 32 bytes, sent again and again
+    beacon = b"\x01\x02\x03\x04" * 8
     get = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test-agent/1.0\r\n\r\n"
 
     def build(w):
@@ -176,14 +196,14 @@ def test_digest(tmp_path):
             c.s2c(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             c.c2s(get)
             c.close()
-        w.write(500.0, eth(ipv4(ip4("10.0.0.9"), ip4("10.0.0.8"), 1, b"\x08\x00" + bytes(40))))       # ICMP: not looked at
+        w.write(500.0, eth(ipv4(ip4("10.0.0.9"), ip4("10.0.0.8"), 1, b"\x08\x00" + bytes(40))))
 
     tables, store, out = digested(tmp_path, build)
     h = content._h8
     payload = tables["payload"][h(struct.pack("<I", 32) + beacon)]
     assert payload[0] == 5 and payload[1] == 0 and payload[2:] == (42, 32)
     assert tables["prefix"][h(beacon[:16])][0] == 5 and tables["prefix"][h(get[:16])][0] == 6
-    assert tables["head"][h(get[:32])][0] == 3 and tables["head"][h(beacon)][0] == 5              # once per flow direction
+    assert tables["head"][h(get[:32])][0] == 3 and tables["head"][h(beacon)][0] == 5
     assert tables["string"][h(b"GET /index.html HTTP/1.1")][0] == 6
     assert tables["string"][h(b"User-Agent: test-agent/1.0")][0] == 6 and tables["string"][h(b"Host: example.com")][2] > 54
     shape = "+%d -%d +%d" % (len(get), 40, len(get))
@@ -193,4 +213,4 @@ def test_digest(tmp_path):
     assert len(per_flow) == store.n and sum(1 for v in per_flow if v == key) == 3 and sum(1 for v in per_flow if v) == 3
     with open(os.path.join(out, "d_shape.txt")) as fh:
         assert fh.read() == "%016x %s\n" % (key, shape)
-    assert len(tables["shape"]) == 1                                                             # one packet is no shape
+    assert len(tables["shape"]) == 1

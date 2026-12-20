@@ -2,11 +2,11 @@
 
     keys = KeyLog.load("keys.log")                      # or KeyLog(secrets_of_pcapng(path)); keys.add(more)
     r = decrypt(c2s, s2c, keys, order)                  # the two reassembled byte streams of one connection
-    r.ok, r.why, r.chunks, r.data, r.certs, r.prefix    # see Result
+    r.ok, r.why, r.chunks, r.data, r.certs, r.prefix    # see Result; with at=, r.times and r.at say when
     h2_messages(*r.data)                                # the HTTP/2 exchanges in it, if that is what it carried
 
 TLS 1.3 (AES-GCM, ChaCha20-Poly1305; 0-RTT data, key updates, a retried hello) and TLS 1.0 - 1.2 (AES-GCM,
-ChaCha20-Poly1305, AES-CBC with the MAC inside or outside; resumed sessions).  Nothing but the standard
+ChaCha20-Poly1305, AES-CBC with the MAC inside or outside; resumed and renegotiated sessions).  Nothing but the standard
 library: the ciphers are written here.  They work on a whole record at a time with byte tables and big
 integers, so the time goes into C code and not into a loop over blocks.
 
@@ -15,7 +15,7 @@ verified on the first record of each key (and on every record with ``full=True``
 keys from a damaged stream, and leaves the rest at the speed of the cipher.  Decryption stops at the
 first record that fails; what came before it is kept.
 
-Not done: SSL 3.0, DTLS and QUIC, renegotiation, compression, suites outside SUITES (Camellia, ARIA,
+Not done: SSL 3.0, DTLS and QUIC, drafts of TLS 1.3, compression, suites outside SUITES (Camellia, ARIA,
 CCM, 3DES, RC4, PSK), TLS 1.2 without a CLIENT_RANDOM line unless the session it resumes was decrypted
 with the same KeyLog before.
 """
@@ -23,8 +23,8 @@ with the same KeyLog before.
 from __future__ import annotations
 
 import hashlib
+import bisect
 import hmac
-import mmap
 import struct
 import sys
 from array import array
@@ -34,8 +34,6 @@ __all__ = ["KeyLog", "Result", "decrypt", "secrets_of_pcapng", "h2_messages", "S
 _fb = int.from_bytes
 _LITTLE = sys.byteorder == "little"
 
-
-# ---- AES ------------------------------------------------------------------------------------------------
 
 def _xtime(a):
     a <<= 1
@@ -56,8 +54,8 @@ def _sbox():
     box = [0] * 256
     p = q = 1
     while True:
-        p = p ^ _xtime(p)                                    # p * 3
-        q ^= q << 1                                          # q / 3
+        p = p ^ _xtime(p)
+        q ^= q << 1
         q ^= q << 2
         q ^= q << 4
         q &= 0xFF
@@ -77,7 +75,7 @@ _SBOX = _sbox()
 _INV = [0] * 256
 for _i, _v in enumerate(_SBOX):
     _INV[_v] = _i
-_S1 = bytes(_SBOX)                                            # the tables bytes.translate() works with
+_S1 = bytes(_SBOX)
 _S2 = bytes(_xtime(v) for v in _SBOX)
 _I1 = bytes(_INV)
 _I9 = bytes(_gmul(v, 9) for v in _INV)
@@ -112,7 +110,7 @@ class _Aes:
             w.append([a ^ b for a, b in zip(w[i - nk], t)])
         self.rk = [bytes(sum(w[4 * r:4 * r + 4], [])) for r in range(self.rounds + 1)]
         dk = [self.rk[0]]
-        for rk in self.rk[1:-1]:                              # the keys of the equivalent inverse cipher
+        for rk in self.rk[1:-1]:
             out = bytearray(16)
             for c in range(0, 16, 4):
                 b = rk[c:c + 4]
@@ -235,7 +233,7 @@ class _Aes:
     def ctr(self, iv, first, n):
         """n blocks of key stream for the counter blocks iv (12 bytes) + first, first + 1, ..."""
         out = bytearray()
-        while n:                                             # the batch size the tables are worth
+        while n:
             m = min(n, 4096)
             cnt = array("I", range(first, first + m))
             if _LITTLE:
@@ -331,8 +329,6 @@ class _Gcm:
         ct = _xor(plain, ks[16:])
         return ct + (self.gh.tag(aad, ct) ^ _fb(ks[:16], "big")).to_bytes(16, "big")
 
-
-# ---- ChaCha20-Poly1305 ----------------------------------------------------------------------------------
 
 def _chacha(key, nonce, first, n):
     """n blocks of ChaCha20 key stream, all of them at once: every word is a big integer, 64 bits a block."""
@@ -435,8 +431,6 @@ class _ChaCha:
         return ct + _poly1305(ks[:32], _poly_data(aad, ct))
 
 
-# ---- key derivation -------------------------------------------------------------------------------------
-
 def _hmac(name, key, msg):
     return hmac.new(key, msg, name).digest()
 
@@ -473,8 +467,6 @@ def _expand_label(name, secret, label, n):
     return _hkdf_expand(name, secret, struct.pack(">HB", n, len(label)) + label + b"\x00", n)
 
 
-# ---- the key log ------------------------------------------------------------------------------------------
-
 _LABELS = ("CLIENT_RANDOM", "CLIENT_EARLY_TRAFFIC_SECRET", "CLIENT_HANDSHAKE_TRAFFIC_SECRET",
            "SERVER_HANDSHAKE_TRAFFIC_SECRET", "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0", "EXPORTER_SECRET",
            "EARLY_EXPORTER_SECRET")
@@ -484,8 +476,8 @@ class KeyLog:
     """The lines of an NSS key log (what SSLKEYLOGFILE collects): label, client random, secret."""
 
     def __init__(self, text=b""):
-        self.secrets = {}                     # client random -> {label: secret}
-        self.sessions = {}                    # session id or ticket -> master secret, learnt from sessions decrypted
+        self.secrets = {}
+        self.sessions = {}
         if text:
             self.add(text)
 
@@ -526,6 +518,40 @@ class KeyLog:
         return True
 
 
+_SECTION = 0x0A0D0D0A
+_BYTE_ORDERS = {b"\x4d\x3c\x2b\x1a": "<", b"\x1a\x2b\x3c\x4d": ">"}
+
+
+def _secret_blocks(fh, step=1 << 22):
+    """(byte order, offset, length) of each Decryption Secrets Block of a pcapng, stepping from block to block
+    through one buffer: only the first bytes of a block are looked at."""
+    buf = bytearray(step)
+    order = "<"
+    unpack = struct.Struct("<II").unpack_from
+    at = 0
+    while True:
+        fh.seek(at)
+        last = fh.readinto(buf) - 12
+        if last < 0:
+            return
+        p = 0
+        while p <= last:
+            kind, ln = unpack(buf, p)
+            if kind != 6:
+                if kind == _SECTION:
+                    order = _BYTE_ORDERS.get(bytes(buf[p + 8:p + 12]))
+                    if order is None:
+                        return
+                    unpack = struct.Struct(order + "II").unpack_from
+                    ln = unpack(buf, p)[1]
+                elif kind == 10:
+                    yield order, at + p, ln
+            if ln < 12 or ln & 3:
+                return
+            p += ln
+        at += p
+
+
 def secrets_of_pcapng(path, limit=1 << 26):
     """Key log text a pcapng file carries in its Decryption Secrets Blocks; b"" if it has none.
 
@@ -535,46 +561,21 @@ def secrets_of_pcapng(path, limit=1 << 26):
     out = []
     size = 0
     try:
-        with open(path, "rb") as fh:
+        with open(path, "rb", buffering=0) as fh:
             if fh.read(4) != b"\x0a\x0d\x0d\x0a":
                 return b""
-            fh.seek(0, 2)
-            n = fh.tell()
-            if n < 28:
-                return b""
-            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m:
-                end = "<"
-                p = 0
-                unpack = struct.unpack_from
-                while p + 12 <= n:
-                    if m[p:p + 4] == b"\x0a\x0d\x0d\x0a":                       # a section: its byte order
-                        magic = m[p + 8:p + 12]
-                        if magic == b"\x4d\x3c\x2b\x1a":
-                            end = "<"
-                        elif magic == b"\x1a\x2b\x3c\x4d":
-                            end = ">"
-                        else:
-                            break
-                        kind = 0x0A0D0D0A
-                        (ln,) = unpack(end + "I", m, p + 4)
-                    else:
-                        kind, ln = unpack(end + "II", m, p)
-                    if ln < 12 or ln & 3 or p + ln > n:
-                        break
-                    if kind == 0x0000000A and ln >= 20:
-                        what, slen = unpack(end + "II", m, p + 8)
-                        if what == 0x544C534B and slen <= ln - 20 and size + slen <= limit:
-                            out.append(m[p + 16:p + 16 + slen])
-                            size += slen
-                    p += ln
+            end = fh.seek(0, 2)
+            for order, at, ln in _secret_blocks(fh):
+                fh.seek(at + 8)
+                what, slen = struct.unpack(order + "II", fh.read(8))
+                if what == 0x544C534B and slen <= ln - 20 and at + ln <= end and size + slen <= limit:
+                    out.append(fh.read(slen))
+                    size += slen
     except (OSError, ValueError, struct.error):
         pass
     return b"\n".join(out)
 
 
-# ---- suites -----------------------------------------------------------------------------------------------
-
-# id -> (name, cipher, key bytes, MAC of a CBC suite, hash of the PRF / of HKDF)
 SUITES = {
     0x1301: ("TLS_AES_128_GCM_SHA256", "gcm", 16, "", "sha256"),
     0x1302: ("TLS_AES_256_GCM_SHA384", "gcm", 32, "", "sha384"),
@@ -607,11 +608,52 @@ SUITES = {
     0xC027: ("TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256", "cbc", 16, "sha256", "sha256"),
     0xC028: ("TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384", "cbc", 32, "sha384", "sha384"),
 }
+_OTHER_SUITES = {
+    0x0004: "TLS_RSA_WITH_RC4_128_MD5", 0x0005: "TLS_RSA_WITH_RC4_128_SHA", 0x000A: "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+    0x0016: "TLS_DHE_RSA_WITH_3DES_EDE_CBC_SHA", 0x0041: "TLS_RSA_WITH_CAMELLIA_128_CBC_SHA",
+    0x0045: "TLS_DHE_RSA_WITH_CAMELLIA_128_CBC_SHA", 0x0084: "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA",
+    0x0088: "TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA", 0x008C: "TLS_PSK_WITH_AES_128_CBC_SHA",
+    0x008D: "TLS_PSK_WITH_AES_256_CBC_SHA", 0x0090: "TLS_DHE_PSK_WITH_AES_128_CBC_SHA",
+    0x0091: "TLS_DHE_PSK_WITH_AES_256_CBC_SHA", 0x00A8: "TLS_PSK_WITH_AES_128_GCM_SHA256",
+    0x00A9: "TLS_PSK_WITH_AES_256_GCM_SHA384", 0x00AA: "TLS_DHE_PSK_WITH_AES_128_GCM_SHA256",
+    0x00AB: "TLS_DHE_PSK_WITH_AES_256_GCM_SHA384", 0x00AE: "TLS_PSK_WITH_AES_128_CBC_SHA256",
+    0x00AF: "TLS_PSK_WITH_AES_256_CBC_SHA384", 0x00B2: "TLS_DHE_PSK_WITH_AES_128_CBC_SHA256",
+    0x00B3: "TLS_DHE_PSK_WITH_AES_256_CBC_SHA384", 0x00BA: "TLS_RSA_WITH_CAMELLIA_128_CBC_SHA256",
+    0x00BE: "TLS_DHE_RSA_WITH_CAMELLIA_128_CBC_SHA256", 0x00C0: "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA256",
+    0x00C4: "TLS_DHE_RSA_WITH_CAMELLIA_256_CBC_SHA256", 0x1304: "TLS_AES_128_CCM_SHA256", 0x1305: "TLS_AES_128_CCM_8_SHA256",
+    0xC007: "TLS_ECDHE_ECDSA_WITH_RC4_128_SHA", 0xC008: "TLS_ECDHE_ECDSA_WITH_3DES_EDE_CBC_SHA",
+    0xC011: "TLS_ECDHE_RSA_WITH_RC4_128_SHA", 0xC012: "TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA",
+    0xC035: "TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA", 0xC036: "TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA",
+    0xC037: "TLS_ECDHE_PSK_WITH_AES_128_CBC_SHA256", 0xC038: "TLS_ECDHE_PSK_WITH_AES_256_CBC_SHA384",
+    0xC03C: "TLS_RSA_WITH_ARIA_128_CBC_SHA256", 0xC03D: "TLS_RSA_WITH_ARIA_256_CBC_SHA384",
+    0xC044: "TLS_DHE_RSA_WITH_ARIA_128_CBC_SHA256", 0xC045: "TLS_DHE_RSA_WITH_ARIA_256_CBC_SHA384",
+    0xC048: "TLS_ECDHE_ECDSA_WITH_ARIA_128_CBC_SHA256", 0xC049: "TLS_ECDHE_ECDSA_WITH_ARIA_256_CBC_SHA384",
+    0xC04C: "TLS_ECDHE_RSA_WITH_ARIA_128_CBC_SHA256", 0xC04D: "TLS_ECDHE_RSA_WITH_ARIA_256_CBC_SHA384",
+    0xC050: "TLS_RSA_WITH_ARIA_128_GCM_SHA256", 0xC051: "TLS_RSA_WITH_ARIA_256_GCM_SHA384",
+    0xC052: "TLS_DHE_RSA_WITH_ARIA_128_GCM_SHA256", 0xC053: "TLS_DHE_RSA_WITH_ARIA_256_GCM_SHA384",
+    0xC05C: "TLS_ECDHE_ECDSA_WITH_ARIA_128_GCM_SHA256", 0xC05D: "TLS_ECDHE_ECDSA_WITH_ARIA_256_GCM_SHA384",
+    0xC060: "TLS_ECDHE_RSA_WITH_ARIA_128_GCM_SHA256", 0xC061: "TLS_ECDHE_RSA_WITH_ARIA_256_GCM_SHA384",
+    0xC072: "TLS_ECDHE_ECDSA_WITH_CAMELLIA_128_CBC_SHA256", 0xC073: "TLS_ECDHE_ECDSA_WITH_CAMELLIA_256_CBC_SHA384",
+    0xC076: "TLS_ECDHE_RSA_WITH_CAMELLIA_128_CBC_SHA256", 0xC077: "TLS_ECDHE_RSA_WITH_CAMELLIA_256_CBC_SHA384",
+    0xC07A: "TLS_RSA_WITH_CAMELLIA_128_GCM_SHA256", 0xC07B: "TLS_RSA_WITH_CAMELLIA_256_GCM_SHA384",
+    0xC07C: "TLS_DHE_RSA_WITH_CAMELLIA_128_GCM_SHA256", 0xC07D: "TLS_DHE_RSA_WITH_CAMELLIA_256_GCM_SHA384",
+    0xC086: "TLS_ECDHE_ECDSA_WITH_CAMELLIA_128_GCM_SHA256", 0xC087: "TLS_ECDHE_ECDSA_WITH_CAMELLIA_256_GCM_SHA384",
+    0xC08A: "TLS_ECDHE_RSA_WITH_CAMELLIA_128_GCM_SHA256", 0xC08B: "TLS_ECDHE_RSA_WITH_CAMELLIA_256_GCM_SHA384",
+    0xC09C: "TLS_RSA_WITH_AES_128_CCM", 0xC09D: "TLS_RSA_WITH_AES_256_CCM", 0xC09E: "TLS_DHE_RSA_WITH_AES_128_CCM",
+    0xC09F: "TLS_DHE_RSA_WITH_AES_256_CCM", 0xC0A0: "TLS_RSA_WITH_AES_128_CCM_8", 0xC0A1: "TLS_RSA_WITH_AES_256_CCM_8",
+    0xC0A2: "TLS_DHE_RSA_WITH_AES_128_CCM_8", 0xC0A3: "TLS_DHE_RSA_WITH_AES_256_CCM_8", 0xC0A4: "TLS_PSK_WITH_AES_128_CCM",
+    0xC0A5: "TLS_PSK_WITH_AES_256_CCM", 0xC0A6: "TLS_DHE_PSK_WITH_AES_128_CCM", 0xC0A7: "TLS_DHE_PSK_WITH_AES_256_CCM",
+    0xC0A8: "TLS_PSK_WITH_AES_128_CCM_8", 0xC0A9: "TLS_PSK_WITH_AES_256_CCM_8", 0xC0AA: "TLS_PSK_DHE_WITH_AES_128_CCM_8",
+    0xC0AB: "TLS_PSK_DHE_WITH_AES_256_CCM_8", 0xC0AC: "TLS_ECDHE_ECDSA_WITH_AES_128_CCM",
+    0xC0AD: "TLS_ECDHE_ECDSA_WITH_AES_256_CCM", 0xC0AE: "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8",
+    0xC0AF: "TLS_ECDHE_ECDSA_WITH_AES_256_CCM_8", 0xCCAB: "TLS_PSK_WITH_CHACHA20_POLY1305_SHA256",
+    0xCCAC: "TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256", 0xCCAD: "TLS_DHE_PSK_WITH_CHACHA20_POLY1305_SHA256",
+}
 _VERSIONS = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1", 0x0303: "TLS 1.2", 0x0304: "TLS 1.3"}
 _HRR = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 _MAX_RECORD = 16384 + 2048
 _MAX_HANDSHAKE = 1 << 20
-_SKIP = 64                                    # records passed over while looking for the one a key fits
+_SKIP = 64
 _SAME_HASH = {0x1301: (0x1303,), 0x1303: (0x1301,)}
 
 
@@ -619,11 +661,13 @@ class Result:
     """What decrypt() found.
 
     ok          the keys fit and records were decrypted
-    why         why not, or why it ended early: "no keys for this session", "suite 0x.... not supported",
+    why         why not, or why it ended early: "no keys for this session", "TLS_..._CCM (0x....) not supported",
                 "keys do not fit", "stream damaged at record N", ...
     version     0x0303, 0x0304, ...; suite, suite_name: the cipher suite; sni, alpn: as negotiated
     chunks      [(side, bytes), ...] application data in the order it was sent; 0 is the client
     data        (client bytes, server bytes): the same, per side
+    times       when each chunk began to arrive: the capture time of its first record (None without ``at``)
+    at          per side (positions in its data, times): when the plaintext of each record arrived
     records     records decrypted
     certs       certificates (DER) of the handshake, the server's chain first.  In TLS 1.3 these exist
                 only here: the Certificate message is encrypted.
@@ -641,6 +685,8 @@ class Result:
         self.alpn = ""
         self.chunks = []
         self.data = (b"", b"")
+        self.times = []
+        self.at = ((array("Q"), array("d")), (array("Q"), array("d")))
         self.records = 0
         self.certs = []
         self.prefix = (b"", b"")
@@ -650,6 +696,8 @@ class Result:
 
     @property
     def version_name(self):
+        if self.version >> 8 == 0x7F:
+            return "TLS 1.3 draft %d" % (self.version & 255)
         return _VERSIONS.get(self.version, "0x%04x" % self.version if self.version else "")
 
     def __repr__(self):
@@ -657,14 +705,13 @@ class Result:
             self.version_name, self.suite_name or "?", "ok" if self.ok else self.why, self.records, len(self.data[0]), len(self.data[1]))
 
 
-# ---- records and handshake messages -------------------------------------------------------------------------
-
-def _start(data, first, p=0):
-    """Where TLS begins in a stream, from ``p`` on: the record with a ClientHello (1) or a ServerHello (2); -1 if nowhere."""
+def _start(data, first, p=0, major=3):
+    """Where TLS begins in a stream, from ``p`` on: the record with a ClientHello (1) or a ServerHello (2); -1 if nowhere.
+    ``major`` 0x7F finds the ServerHello of an early draft of TLS 1.3."""
     n = len(data)
     p = data.find(b"\x16\x03", p)
     while 0 <= p < 65536:
-        if p + 11 <= n and data[p + 2] <= 4 and data[p + 5] == first and data[p + 9] == 3:
+        if p + 11 <= n and data[p + 2] <= 4 and data[p + 5] == first and data[p + 9] == major:
             ln = (data[p + 3] << 8) | data[p + 4]
             body = (data[p + 6] << 16) | (data[p + 7] << 8) | data[p + 8]
             if 4 < ln <= _MAX_RECORD and 34 <= body <= _MAX_HANDSHAKE:
@@ -787,15 +834,13 @@ def _cert_list(body, tls13):
     return out
 
 
-# ---- keys at work -------------------------------------------------------------------------------------------
-
 class _Key:
     """One key of one direction: decrypts its records in order."""
 
     def __init__(self, name):
         self.name = name
         self.seq = 0
-        self.seen = 0                         # records it has decrypted
+        self.seen = 0
 
     def open(self, kind, version, frag, check):
         raise NotImplementedError
@@ -879,22 +924,27 @@ class _KeyCbc(_Key):
             if not hmac.compare_digest(_hmac(self.mac, self.mac_key, head + struct.pack(">H", len(plain)) + plain), tag):
                 return None
         if version < 0x0302:
-            self.iv = frag[-16:]                # TLS 1.0: the next record goes on where this one ended
+            self.iv = frag[-16:]
         return plain
 
 
 class _Side:
     def __init__(self, who, data, start):
-        self.who = who                        # 0 the client, 1 the server
+        self.who = who
         self.data = data
         self.recs, self.whole = _records(data, start)
-        self.hs = bytearray()                 # handshake bytes of a message that is not complete yet
-        self.out = []                         # (where its record ends in the stream, plaintext)
-        self.done = 0                         # records decrypted
+        self.hs = bytearray()
+        self.out = []
+        self.done = 0
         self.fail = ""
         self.total = 0
-        self.said = []                        # handshake messages in the clear, by type
-        self.ticket = b""
+        self.said = []
+        self.next_record = 0
+        self.encrypted = False
+        self.key_changes = 0
+        self.rekeyed = False
+        self.hello = None
+        self.tickets = {}
 
 
 def _plain_hellos(side, want):
@@ -916,8 +966,20 @@ def _plain_hellos(side, want):
     return out
 
 
-def _fail(side, index, keys_fit):
-    side.fail = "stream damaged at record %d (%s)" % (index + 1, ("client", "server")[side.who]) if keys_fit else "keys do not fit"
+_UNFIT = {"app": "handshake decrypted, the keys for the data do not fit", "again": "keys do not fit after the renegotiation"}
+
+
+def _fail(side, index, key):
+    """Why a record did not open: a key that opened records before has met damage, one that never did is wrong."""
+    if key.seen:
+        side.fail = "stream damaged at record %d (%s)" % (index + 1, ("client", "server")[side.who])
+    else:
+        side.fail = _UNFIT.get(key.name, "keys do not fit") if side.done else "keys do not fit"
+
+
+def _unsupported(suite):
+    name = _OTHER_SUITES.get(suite)
+    return "%s (0x%04x) not supported" % (name, suite) if name else "suite 0x%04x not supported" % suite
 
 
 def _run13(side, keys, res, full, limit, may_skip):
@@ -926,10 +988,10 @@ def _run13(side, keys, res, full, limit, may_skip):
     skipped = 0
     buf = side.hs
     for index, (kind, version, a, b) in enumerate(side.recs):
-        if kind == 20 or kind == 22:                         # compatibility ChangeCipherSpec, hellos in the clear
+        if kind == 20 or kind == 22:
             continue
         if kind != 23:
-            break                                            # an alert in the clear: the handshake failed
+            break
         if i >= len(keys):
             side.fail = "no keys for the rest of this session" if side.done else "no keys for what the %s sent" % ("client", "server")[side.who]
             break
@@ -938,7 +1000,6 @@ def _run13(side, keys, res, full, limit, may_skip):
             break
         frag = side.data[a:b]
         key = keys[i]
-        # 0-RTT data may or may not end with a message; the key after it is tried when its own does not fit
         check = full or not key.seen or key.name == "early"
         plain = key.open(23, version, frag, check)
         if plain is None:
@@ -951,19 +1012,19 @@ def _run13(side, keys, res, full, limit, may_skip):
                         break
         if plain is None:
             if not key.seen and may_skip and skipped < _SKIP:
-                skipped += 1                                 # 0-RTT data the server refused, or a key the log lacks
+                skipped += 1
                 continue
-            _fail(side, index, side.done > 0)
+            _fail(side, index, key)
             break
         end = len(plain)
         while end and not plain[end - 1]:
             end -= 1
         if not end:
-            _fail(side, index, side.done > 0)
+            _fail(side, index, key)
             break
         inner = plain[end - 1]
         if inner not in (21, 22, 23):
-            _fail(side, index, side.done > 0)
+            _fail(side, index, key)
             break
         key.seq += 1
         key.seen += 1
@@ -977,66 +1038,155 @@ def _run13(side, keys, res, full, limit, may_skip):
         elif inner == 22:
             buf += plain[:end - 1]
             for t, body in _messages(buf):
-                if t == 8 and side.who:                      # EncryptedExtensions
+                if t == 8 and side.who:
                     res.alpn = res.alpn or _alpn(_extensions(body, 0).get(16))
                 elif t == 11:
                     res.certs += _cert_list(body, True)
-                elif t == 5 and key.name == "early":         # EndOfEarlyData
+                elif t == 5 and key.name == "early":
                     i += 1
-                elif t == 20 and key.name == "hs":           # Finished: the application key is next
+                elif t == 20 and key.name == "hs":
                     i += 1
-                elif t == 24 and key.name == "app":          # KeyUpdate
+                elif t == 24 and key.name == "app":
                     keys.insert(i + 1, key.next())
                     i += 1
 
 
+def _said12(side, res, kind, body):
+    """What a handshake message of TLS 1.0 - 1.2 leaves behind: certificates, a session ticket, the hello of a renegotiation."""
+    if kind == 11:
+        res.certs += [der for der in _cert_list(body, False) if not side.encrypted or der not in res.certs]
+    elif kind == 4 and len(body) >= 6:
+        side.tickets[side.key_changes] = body[6:6 + ((body[4] << 8) | body[5])]
+    elif kind == 1 + side.who and side.encrypted:
+        side.hello = _hello(body, side.who == 1)
+
+
 def _run12(side, key, res, full, limit):
-    """The records of one direction of TLS 1.0 - 1.2: in the clear up to ChangeCipherSpec, then under ``key``."""
-    secret = False
+    """The records of one direction of TLS 1.0 - 1.2 from where it stands: in the clear up to ChangeCipherSpec,
+    then under ``key`` until the keys are changed again (a renegotiation) or the records end."""
     buf = side.hs
-    for index, (kind, version, a, b) in enumerate(side.recs):
+    recs = side.recs
+    side.rekeyed = False
+    for index in range(side.next_record, len(recs)):
+        kind, version, a, b = recs[index]
         frag = side.data[a:b]
-        if not secret:
+        if not side.encrypted:
             if kind == 20:
-                secret = True
+                side.encrypted = True
+                side.key_changes += 1
+                del buf[:]
             elif kind == 22:
                 buf += frag
                 for t, body in _messages(buf):
                     side.said.append(t)
-                    if t == 11:
-                        res.certs += _cert_list(body, False)
-                    elif t == 4 and len(body) >= 6:          # NewSessionTicket: what a later session resumes with
-                        side.ticket = body[6:6 + ((body[4] << 8) | body[5])]
+                    _said12(side, res, t, body)
             elif kind == 21:
                 break
             continue
-        if kind == 20:
-            side.fail = side.fail or "renegotiated: the rest is not read"
-            break
         if side.total > limit:
             res.cut = True
             break
         plain = key.open(kind, version, frag, full or not key.seen)
         if plain is None:
-            _fail(side, index, side.done > 0)
+            _fail(side, index, key)
             break
         key.seq += 1
         key.seen += 1
         side.done += 1
-        if kind == 23 and plain:
-            side.out.append((b, plain))
-            side.total += len(plain)
+        if kind == 23:
+            if plain:
+                side.out.append((b, plain))
+                side.total += len(plain)
+        elif kind == 22:
+            buf += plain
+            for t, body in _messages(buf):
+                _said12(side, res, t, body)
+        elif kind == 20:
+            side.key_changes += 1
+            side.next_record = index + 1
+            side.rekeyed = True
+            break
 
 
-def _interleave(sides, order):
-    """The plaintext of both directions as [(side, bytes)], in the order the records arrived."""
+def _keys12(version, suite, master, random, srandom, mac_outside, name="app"):
+    """The keys of both directions of TLS 1.0 - 1.2, the client's first.  ValueError where TLS 1.0 and 1.1 lack their MD5."""
+    _, cipher, klen, mac, prf = SUITES[suite]
+    mlen = hashlib.new(mac).digest_size if mac else 0
+    ivlen = {"gcm": 4, "chacha": 12}.get(cipher, 16 if version == 0x0301 else 0)
+    block = _prf(version, prf, master, b"key expansion", srandom + random, 2 * (mlen + klen + ivlen))
+    pair = []
+    for who in (0, 1):
+        mk = block[who * mlen:(who + 1) * mlen]
+        key = block[2 * mlen + who * klen:2 * mlen + (who + 1) * klen]
+        iv = block[2 * (mlen + klen) + who * ivlen:2 * (mlen + klen) + (who + 1) * ivlen]
+        if cipher == "gcm":
+            k = _KeyGcm12(key, iv)
+        elif cipher == "chacha":
+            k = _KeyChaCha12(key, iv)
+        else:
+            k = _KeyCbc(key, mk, mac, iv, mac_outside)
+        k.name = name
+        pair.append(k)
+    return pair
+
+
+def _master(keys, random, csid, ssid, cext):
+    """The master secret of a TLS 1.0 - 1.2 session: its line in the log, or that of the session it resumes."""
+    master = keys.get(random, "CLIENT_RANDOM")
+    if master is None and ssid and ssid == csid:
+        master = keys.sessions.get(bytes(ssid))
+    if master is None and cext.get(35):
+        master = keys.sessions.get(bytes(cext[35]))
+    return master if master is not None and len(master) == 48 else None
+
+
+def _renegotiated(client, server, keys, version, sessions):
+    """-> (the keys after a renegotiation, ""), or (None, why there are none).  Both hellos went under the keys before."""
+    ch, sh = client.hello, server.hello
+    client.hello = server.hello = None
+    if not ch or not sh:
+        return None, "renegotiated: the rest is not read"
+    suite = sh[3]
+    if suite not in SUITES or suite >> 8 == 0x13:
+        return None, _unsupported(suite)
+    master = _master(keys, ch[1], ch[2], sh[2], ch[4])
+    if master is None:
+        return None, "no keys after the renegotiation"
+    sessions.append((sh[2], master))
+    return _keys12(version, suite, master, ch[1], sh[1], 22 in sh[4], "again"), ""
+
+
+def _arrivals(side, at):
+    """-> when each piece of a side's plaintext arrived (the last byte of its record; None where ``at`` does not say),
+    and the same as (positions in the plaintext, times)."""
+    where, when = array("Q"), array("d")
+    if not at:
+        return [None] * len(side.out), (where, when)
+    raw, seen = at[side.who]
+    times = []
+    p = 0
+    for end, plain in side.out:
+        k = bisect.bisect_right(raw, end - 1) - 1
+        times.append(seen[k] if k >= 0 else None)
+        if k >= 0:
+            where.append(p)
+            when.append(seen[k])
+        p += len(plain)
+    return times, (where, when)
+
+
+def _interleave(sides, order, arrivals):
+    """The plaintext of both directions in the order the records arrived: [(side, bytes)], and when each began."""
     chunks = []
+    times = []
 
-    def add(who, plain):
+    def add(who, k):
+        plain = sides[who].out[k][1]
         if chunks and chunks[-1][0] == who:
             chunks[-1][1] += plain
         else:
             chunks.append([who, bytearray(plain)])
+            times.append(arrivals[who][k])
 
     at = [0, 0]
     seen = [0, 0]
@@ -1052,16 +1202,16 @@ def _interleave(sides, order):
         out = sides[who].out
         k = at[who]
         while k < len(out) and out[k][0] <= seen[who]:
-            add(who, out[k][1])
+            add(who, k)
             k += 1
         at[who] = k
     for who in (0, 1):
-        for _, plain in sides[who].out[at[who]:]:
-            add(who, plain)
-    return [(who, bytes(plain)) for who, plain in chunks]
+        for k in range(at[who], len(sides[who].out)):
+            add(who, k)
+    return [(who, bytes(plain)) for who, plain in chunks], times
 
 
-def decrypt(c2s, s2c, keys, order=None, limit=8 << 20, full=False):
+def decrypt(c2s, s2c, keys, order=None, limit=8 << 20, full=False, at=None):
     """Decrypt one TLS connection.
 
     c2s, s2c    what the client and the server sent, as reassembled byte streams.  They may begin with
@@ -1071,18 +1221,20 @@ def decrypt(c2s, s2c, keys, order=None, limit=8 << 20, full=False):
                 chunks themselves; without it all of the client's data comes first
     limit       stop after this much plaintext per direction
     full        verify the tag of every record, not only of the first under each key
+    at          per side (positions in its stream, times), both ascending: when the bytes from each position on
+                arrived.  With it the plaintext is timed (Result.times, Result.at).
 
     -> Result.  Never raises on what the streams hold.
     """
     try:
-        return _decrypt(bytes(c2s), bytes(s2c), keys if isinstance(keys, KeyLog) else KeyLog(keys or b""), order, limit, full)
-    except Exception as exc:                                 # a stream no parser foresaw must not take the caller down
+        return _decrypt(bytes(c2s), bytes(s2c), keys if isinstance(keys, KeyLog) else KeyLog(keys or b""), order, limit, full, at)
+    except Exception as exc:
         res = Result()
         res.why = "stream damaged (%s)" % type(exc).__name__
         return res
 
 
-def _decrypt(c2s, s2c, keys, order, limit, full):
+def _decrypt(c2s, s2c, keys, order, limit, full, at=None):
     res = Result()
 
     def begin(who, data, kind):
@@ -1107,21 +1259,27 @@ def _decrypt(c2s, s2c, keys, order, limit, full):
     if shs and shs[0][1] == _HRR:
         shs = shs[1:]
     if not shs:
-        res.why = "no answer from the server"
+        draft = _start(s2c, 2, 0, 0x7F)
+        if draft >= 0:
+            res.version = 0x7F00 | s2c[draft + 10]
+        res.why = "%s not supported" % res.version_name if draft >= 0 else "no answer from the server"
         return res
     version, srandom, ssid, suite, sext = shs[0]
     if sext.get(43) and len(sext[43]) == 2:
         version = (sext[43][0] << 8) | sext[43][1]
     res.version, res.suite = version, suite
     known = SUITES.get(suite)
-    res.suite_name = known[0] if known else ""
+    res.suite_name = known[0] if known else _OTHER_SUITES.get(suite, "")
+    if version >> 8 == 0x7F:
+        res.why = "%s not supported" % res.version_name
+        return res
     if known is None or (version == 0x0304) != (suite >> 8 == 0x13):
-        res.why = "suite 0x%04x not supported" % suite
+        res.why = _unsupported(suite)
         return res
     if not 0x0301 <= version <= 0x0304:
         res.why = "%s not supported" % _VERSIONS.get(version, "version 0x%04x" % version)
         return res
-    name, cipher, klen, mac, prf = known
+    prf = known[4]
     sides = (client, server)
 
     if version == 0x0304:
@@ -1136,7 +1294,6 @@ def _decrypt(c2s, s2c, keys, order, limit, full):
                 if short != "early":
                     out.append(_Key13(short, suite, secret))
                 elif 42 in cext:
-                    # 0-RTT data is under the suite of the session it resumes: this one, or one with the same hash
                     out += [_Key13(short, s, secret) for s in (suite,) + _SAME_HASH.get(suite, ())]
             return out
 
@@ -1146,48 +1303,44 @@ def _decrypt(c2s, s2c, keys, order, limit, full):
             res.why = "no keys for this session"
             return res
         for side, c in chains:
-            # records may have to be passed over: 0-RTT data without its secret, a handshake without its own
             _run13(side, c, res, full, limit, not c or c[0].name == "app" or (side is client and 42 in cext))
         res.resumed = 41 in sext
     else:
-        master = keys.get(random, "CLIENT_RANDOM")
+        master = _master(keys, random, csid, ssid, cext)
         if master is None:
-            master = keys.sessions.get(bytes(ssid)) if ssid and ssid == csid else None
-            if master is None and cext.get(35):
-                master = keys.sessions.get(bytes(cext[35]))
-        if master is None or len(master) != 48:
             res.why = "no keys for this session"
             return res
         res.alpn = _alpn(sext.get(16))
-        etm = cipher == "cbc" and 22 in sext
-        mlen = hashlib.new(mac).digest_size if mac else 0
-        ivlen = {"gcm": 4, "chacha": 12}.get(cipher, 16 if version == 0x0301 else 0)
         try:
-            block = _prf(version, prf, master, b"key expansion", srandom + random, 2 * (mlen + klen + ivlen))
-        except ValueError:                                   # no MD5 on this machine
+            pair = _keys12(version, suite, master, random, srandom, 22 in sext)
+        except ValueError:
             res.why = "%s not supported here" % _VERSIONS[version]
             return res
-        for who in (0, 1):
-            mk = block[who * mlen:(who + 1) * mlen]
-            key = block[2 * mlen + who * klen:2 * mlen + (who + 1) * klen]
-            iv = block[2 * (mlen + klen) + who * ivlen:2 * (mlen + klen) + (who + 1) * ivlen]
-            if cipher == "gcm":
-                k = _KeyGcm12(key, iv)
-            elif cipher == "chacha":
-                k = _KeyChaCha12(key, iv)
-            else:
-                k = _KeyCbc(key, mk, mac, iv, etm)
-            _run12(sides[who], k, res, True if cipher == "cbc" else full, limit)
-        res.resumed = 14 not in server.said and server.done > 0          # no ServerHelloDone: an abbreviated handshake
-        if client.done or server.done:                       # what a later, resumed session will refer to
-            if ssid:
-                keys.sessions[bytes(ssid)] = master
-            if server.ticket:
-                keys.sessions[bytes(server.ticket)] = master
+        sessions = [(ssid, master)]
+        while True:
+            for side, key in zip(sides, pair):
+                _run12(side, key, res, full, limit)
+            if not (client.rekeyed and server.rekeyed):
+                why = "renegotiated: the rest is not read"
+                break
+            pair, why = _renegotiated(client, server, keys, version, sessions)
+            if pair is None:
+                break
+        for side in sides:
+            if side.rekeyed and side.next_record < len(side.recs):
+                side.fail = side.fail or why
+        res.resumed = 14 not in server.said and server.done > 0
+        if client.done or server.done:
+            for n, (sid, secret) in enumerate(sessions):
+                for known in (sid, server.tickets.get(n)):
+                    if known:
+                        keys.sessions[bytes(known)] = secret
 
     res.records = client.done + server.done
     res.ok = res.records > 0
-    res.chunks = _interleave(sides, order)
+    arrivals = [_arrivals(side, at) for side in sides]
+    res.chunks, res.times = _interleave(sides, order, [times for times, _ in arrivals])
+    res.at = tuple(timed for _, timed in arrivals)
     res.data = (b"".join(p for _, p in client.out), b"".join(p for _, p in server.out))
     fails = [s.fail for s in sides if s.fail]
     if not res.ok:
@@ -1200,8 +1353,6 @@ def _decrypt(c2s, s2c, keys, order, limit, full):
         res.why = "stream damaged after record %d" % res.records
     return res
 
-
-# ---- HTTP/2 in the plaintext ----------------------------------------------------------------------------------
 
 _H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 _STATIC = (
@@ -1216,7 +1367,6 @@ _STATIC = (
     ("proxy-authorization", ""), ("range", ""), ("referer", ""), ("refresh", ""), ("retry-after", ""), ("server", ""), ("set-cookie", ""),
     ("strict-transport-security", ""), ("transfer-encoding", ""), ("user-agent", ""), ("vary", ""), ("via", ""), ("www-authenticate", ""))
 
-# The Huffman code of HPACK is canonical: the symbols of each code length, in order, say all of it.
 _HUFF_LENGTHS = (
     (5, (48, 49, 50, 97, 99, 101, 105, 111, 115, 116)),
     (6, (32, 37, 45, 46, 47, 51, 52, 53, 54, 55, 56, 57, 61, 65, 95, 98, 100, 102, 103, 104, 108, 109, 110, 112, 114, 117)),
@@ -1244,7 +1394,7 @@ _HUFF_LENGTHS = (
 
 
 def _huffman():
-    codes = {}                                # (bits, code) -> symbol
+    codes = {}
     code = last = 0
     for bits, symbols in _HUFF_LENGTHS:
         code <<= bits - last
@@ -1268,7 +1418,7 @@ def _unhuff(data):
     while pos < n:
         for bits in _HUFF_BITS:
             if pos + bits > n:
-                return bytes(out)                 # the padding at the end
+                return bytes(out)
             sym = huff.get((bits, (value >> (n - pos - bits)) & ((1 << bits) - 1)))
             if sym is not None:
                 break
@@ -1285,7 +1435,7 @@ class _Hpack:
     """One direction's header decompression: the table both ends keep in step."""
 
     def __init__(self):
-        self.table = []                       # newest first
+        self.table = []
         self.size = 0
         self.limit = 4096
 
@@ -1323,7 +1473,7 @@ class _Hpack:
     def _entry(self, i):
         if 1 <= i <= len(_STATIC):
             return _STATIC[i - 1]
-        return self.table[i - len(_STATIC) - 1]                  # IndexError: the table is not what the sender had
+        return self.table[i - len(_STATIC) - 1]
 
     def _shrink(self):
         while self.size > self.limit and self.table:
@@ -1341,7 +1491,7 @@ class _Hpack:
                 i, p = self._int(block, p, 7)
                 out.append(self._entry(i))
                 continue
-            if c & 0xE0 == 0x20:                                 # the sender changes the size of its table
+            if c & 0xE0 == 0x20:
                 self.limit, p = self._int(block, p, 5)
                 if self.limit > 1 << 24:
                     raise ValueError("table size")
@@ -1408,18 +1558,18 @@ def h2_messages(c2s, s2c, limit=64 << 20):
                     if status >= 200 or not s["status"]:
                         s["status"] = status
             if s["status"] >= 200 and s["response_headers"] and not any(k == ":status" for k, _ in fields):
-                s["response_headers"] += fields                     # trailers
+                s["response_headers"] += fields
             else:
                 s["response_headers"] = [f for f in s["response_headers"] if s["status"] < 200] + fields
 
     for who, data, start in ((0, c2s, len(_H2_PREFACE)), (1, s2c, 0)):
         hpack = _Hpack()
-        pending = None                        # (stream, whose headers, side, block so far) while CONTINUATION frames are due
+        pending = None
         try:
             for kind, flags, sid, body in _h2_frames(data, start):
                 if pending is not None and kind != 9:
                     break
-                if kind == 0:                                    # DATA
+                if kind == 0:
                     if flags & 0x08:
                         if not body or body[0] >= len(body):
                             break
@@ -1428,7 +1578,7 @@ def h2_messages(c2s, s2c, limit=64 << 20):
                     if total > limit:
                         break
                     stream(sid)["response_body" if who else "request_body"] += body
-                elif kind in (1, 5):                             # HEADERS, PUSH_PROMISE
+                elif kind in (1, 5):
                     if flags & 0x08:
                         if not body or body[0] >= len(body):
                             break
@@ -1436,7 +1586,7 @@ def h2_messages(c2s, s2c, limit=64 << 20):
                     if kind == 1 and flags & 0x20:
                         body = body[5:]
                     target, side = sid, who
-                    if kind == 5:                                # the request the server answers unasked
+                    if kind == 5:
                         if len(body) < 4:
                             break
                         target, body, side = _fb(body[:4], "big") & 0x7FFFFFFF, body[4:], 0
@@ -1444,7 +1594,7 @@ def h2_messages(c2s, s2c, limit=64 << 20):
                         headers(target, side, body, hpack)
                     else:
                         pending = (sid, target, side, bytearray(body))
-                elif kind == 9:                                  # CONTINUATION
+                elif kind == 9:
                     if pending is None or pending[0] != sid:
                         break
                     pending[3].extend(body)
@@ -1454,7 +1604,7 @@ def h2_messages(c2s, s2c, limit=64 << 20):
                         headers(pending[1], pending[2], bytes(pending[3]), hpack)
                         pending = None
         except (ValueError, IndexError):
-            pass                              # the table is out of step from here on: keep what was read
+            pass
     out = []
     for sid in sorted(streams):
         s = streams[sid]

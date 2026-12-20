@@ -9,7 +9,6 @@ IP_PROTOCOLS = {
 }
 PORT_PROTOCOLS = frozenset((6, 17, 33, 132, 136))
 
-# server port -> service name; (ip_proto, port) entries win over plain ports
 SERVICES = {
     20: "FTP data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 37: "Time", 43: "WHOIS",
     53: "DNS", 67: "DHCP", 68: "DHCP", 69: "TFTP", 79: "Finger", 80: "HTTP", 88: "Kerberos",
@@ -38,11 +37,9 @@ SERVICES = {
 }
 SERVER_PORTS = frozenset(k for k in SERVICES if isinstance(k, int))
 
-# discovery / housekeeping chatter that the noise switch hides (UDP only: a TCP probe of these ports is not noise)
 NOISE_PORTS = frozenset((67, 68, 137, 138, 546, 547, 1900, 3702, 5353, 5355, 17500, 57621))
-NOISE_IP_PROTOCOLS = frozenset((2, 103, 112))          # IGMP, PIM, VRRP
+NOISE_IP_PROTOCOLS = frozenset((2, 103, 112))
 
-# what detect.py can name (the index is what the engines store), how it is shown, and where it belongs
 APPS = ("", "tls", "http", "ssh", "dns", "smtp", "ftp", "pop3", "imap", "telnet", "smb", "rdp", "mysql",
         "postgres", "mssql", "ldap", "kerberos", "dcerpc", "vnc", "redis", "mqtt", "irc", "rtsp", "sip", "socks",
         "bittorrent", "rsync", "git", "xmpp", "amqp", "mongodb", "x11", "sunrpc", "bgp", "tns", "pptp", "stratum",
@@ -60,9 +57,8 @@ APP_NAMES = {
     "openvpn": "OpenVPN", "ike": "IKE", "tftp": "TFTP", "syslog": "Syslog", "ssdp": "SSDP", "radius": "RADIUS",
     "netflow": "NetFlow",
 }
-# ports a protocol is at home on; one seen elsewhere is "offport".  Protocols without an entry have no home.
 HOME = {name: frozenset(ports) for name, ports in {
-    "tls": (443, 465, 563, 636, 853, 989, 990, 992, 993, 995, 2376, 3269, 5061, 5223, 5671, 5986, 6443, 6697,
+    "tls": (443, 465, 563, 636, 853, 989, 990, 992, 993, 995, 2376, 3269, 5061, 5223, 5228, 5671, 5986, 6443, 6697,
             8443, 8883, 9443),
     "http": (80, 81, 591, 631, 2375, 3000, 3128, 5000, 5985, 8000, 8008, 8080, 8081, 8088, 8888, 9000, 9090, 9200),
     "ssh": (22, 2222), "dns": (53,), "smtp": (25, 587, 2525), "ftp": (21, 2121), "pop3": (110,), "imap": (143,),
@@ -88,6 +84,12 @@ LINKTYPES = {
     0: "BSD loopback", 1: "Ethernet", 12: "Raw IP", 14: "Raw IP", 101: "Raw IP", 105: "802.11",
     108: "OpenBSD loopback", 113: "Linux cooked", 127: "802.11 radiotap", 228: "Raw IPv4",
     229: "Raw IPv6", 276: "Linux cooked v2",
+    9: "PPP", 50: "PPP", 204: "PPP", 104: "Cisco HDLC", 242: "IP over InfiniBand", 10: "FDDI",
+    240: "netANALYZER", 109: "OpenBSD enc", 226: "Solaris ipnet", 117: "pflog", 239: "NFLOG", 258: "PKTAP",
+    6: "Token Ring", 107: "Frame Relay", 119: "Prism", 163: "AVS", 192: "PPI", 187: "Bluetooth",
+    201: "Bluetooth", 254: "Bluetooth", 251: "Bluetooth LE", 256: "Bluetooth LE", 189: "USB", 220: "USB",
+    249: "USB", 195: "802.15.4", 230: "802.15.4", 227: "CAN", 252: "Wireshark upper PDU", 253: "Netlink",
+    140: "MTP2", 141: "MTP3", 142: "SCCP", 143: "DOCSIS",
 }
 TCP_FLAGS = ((0x02, "S"), (0x10, "A"), (0x01, "F"), (0x04, "R"), (0x08, "P"), (0x20, "U"))
 

@@ -13,61 +13,116 @@ mod quic;
 mod rx;
 
 use hash::Fx;
-use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::BuildHasherDefault;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 9;
 const CHUNK: usize = 1 << 24;
 const MAX_PACKET: u64 = 1 << 18;
 const MAX_BLOCK: u64 = 1 << 28;
-const MAX_NAMED_IPS: usize = 200_000;
+const MAX_NAMED_IPS: usize = 2_000_000;
+const MAX_NAME_BYTES: usize = 1 << 26;
+const MAX_ASK_BYTES: usize = 1 << 26;
+const UNREAD_SHOWN: usize = 4;
 const MAX_DNS_NAMES: usize = 100_000;
+const COMMENT_MAX: usize = 500;
+const NEXT_KNOWN: u8 = 1;
+const GAP_OPEN: u8 = 4;
+const DATA_SEEN: u8 = 16;
+const ACK_KNOWN: u8 = 64;
+const SEQ_NEAR: u32 = 1 << 20;
+const NOT_TCP: u8 = 0;
+const OPEN: u8 = 1;
+const CLOSED: u8 = 2;
+const CLIENT_RESET: u8 = 3;
+const SERVER_RESET: u8 = 4;
+const REFUSED: u8 = 5;
+const UNANSWERED: u8 = 6;
+const SEQ_HALF: u32 = 0x8000_0000;
+const EPB_DROPS: [u16; 1] = [4];
+const ISB_DROPS: [u16; 2] = [5, 7];
+const ASKS_A_STREAM: u8 = 64;
+const MAX_ASKS: u64 = 2_000_000;
+const LATER_PACKETS: u8 = 40;
 const TIMELINE_MAX: usize = 100_000;
 const STREAM_CAP: usize = 32768;
 const HTTP_CAP: usize = 8192;
 const MAX_STREAMS: usize = 65536;
+const HELD_SEGMENTS: usize = 4;
+const AHEAD_SEGMENTS: usize = 8;
+const AHEAD_BYTES: usize = 1 << 16;
+const MAX_AHEAD: usize = 1024;
+const PRELUDE_RECORDS: usize = 4;
+const METHOD_LEN: usize = 16;
+const LOGIN_HEAD: usize = 2048;
+const TELNET_WINDOW: u8 = 200;
+const NO_LOGIN: u8 = 0;
+const HAS_LOGIN: u8 = 1;
+const FORM_AWAITED: u8 = 2;
+const MIDSTREAM_LOOKS: u8 = 8;
+const LOOKING: u8 = 4;
+const UNDECIDED: u8 = 0;
+const TLS_HELLO: u8 = 1;
+const HTTP_HEAD: u8 = 2;
+const NEITHER: u8 = 5;
+const DNS_CUT: u8 = 6;
+const TLS_LATER: u8 = 7;
+const DNS_NEXT: u8 = LOOKING + MIDSTREAM_LOOKS;
 const SSH_WINDOW: u64 = 200;
 const DEFAULT_MAX_FLOWS: usize = 4_000_000;
 const TL_LIMIT: i64 = 1 << 62;
-const IDLE: f64 = 120.0; // seconds of silence after which the same addresses and ports are a new flow
+const IDLE: f64 = 120.0;
 const TUNNEL_DEPTH: usize = 8;
-const LOGIN_WINDOW: u8 = 24; // payload packets of a mail or FTP session that are checked for a password
-const RESYNC_SPAN: u64 = 1 << 26; // how far past a damaged spot the next good record is looked for
+const LOGIN_WINDOW: u8 = 24;
+const RESYNC_SPAN: u64 = 1 << 26;
 const RESYNC_STEP: usize = 1 << 20;
 const RESYNC_BLOCK: usize = 1 << 19;
-const RESYNC_RECORD: usize = 1 << 20; // a record bigger than this is not a place to resume at
-const MAX_WIRE: u64 = 1 << 24; // a wire length beyond this is damage, not a packet
-const DAMAGED: u8 = 1; // mark bits
+const RESYNC_RECORD: usize = 1 << 20;
+const MAX_WIRE: u64 = 1 << 24;
+const DAMAGED: u8 = 1;
 const LOGIN: u8 = 2;
 const SELFSIGNED: u8 = 4;
 const FRAGMENTED: u8 = 8;
-const QUIC_PACKETS: u8 = 16; // datagrams of a QUIC flow that are looked at for its hellos
-const MAX_QUIC: usize = 4096; // QUIC flows whose hellos are being put together at one time; then start over
-const FRAG_MAX: usize = 1 << 16; // datagrams whose first fragment is remembered; then start over
-const FRAG_WAIT: usize = 4096; // fragments that wait for the first one of their datagram
-const FRAG_TIME: f64 = 60.0; // seconds a datagram's fragments may lie apart
-const WAITING: u32 = 0xFFFF_FFFF; // in pkt_flow: not known yet
-const STEP: usize = 1 << 20; // bytes fetched from the file at a time
-const MEMO_MAX: usize = 1 << 16; // remembered handshake shapes; beyond this they are simply recomputed
+const QUIC_PACKETS: u8 = 16;
+const MAX_QUIC: usize = 4096;
+const FRAG_MAX: usize = 1 << 16;
+const FRAG_WAIT: usize = 4096;
+const FRAG_TIME: f64 = 60.0;
+const HALF_MAX: usize = 1 << 16;
+const NFLOG_FIELDS: usize = 32;
+const NEAR_BEFORE: i64 = 86400;
+const NEAR_AFTER: i64 = 2_592_000;
+const UNREAD: &str = "Link type ";
+const WAITING: u32 = 0xFFFF_FFFF;
+const STEP: usize = 1 << 20;
+const MEMO_MAX: usize = 1 << 16;
 
 const SERVER_PORTS: [u16; 128] = [
-    20, 21, 22, 23, 25, 37, 43, 53, 67, 68, 69, 79, 80, 88, 102, 110, 111, 113, 119, 123, 135, 137, 138, 139, 143,
-    161, 162, 179, 389, 427, 443, 445, 464, 465, 500, 502, 512, 513, 514, 515, 520, 546, 547, 548, 554, 587, 631,
-    636, 853, 873, 989, 990, 993, 995, 1080, 1194, 1433, 1521, 1645, 1646, 1701, 1723, 1812, 1813, 1883, 1900,
-    1935, 2049, 2123, 2152, 2181, 2375, 2376, 2404, 3128, 3260, 3268, 3306, 3389, 3478, 3544, 3702, 4500, 4789,
-    5060, 5061, 5222, 5228, 5246, 5247, 5353, 5355, 5432, 5672, 5683, 5900, 5938, 5985, 5986, 6081, 6379, 6443,
-    6667, 6697, 6881, 8000, 8008, 8080, 8088, 8443, 8883, 8888, 9000, 9042, 9050, 9090, 9092, 9100, 9200, 9418,
-    11211, 17500, 20000, 27017, 44818, 47808, 51820, 57621,
+    20, 21, 22, 23, 25, 37, 43, 53, 67, 68, 69, 79, 80, 88, 102, 110, 111, 113, 119, 123, 135, 137, 138, 139, 143, 161,
+    162, 179, 389, 427, 443, 445, 464, 465, 500, 502, 512, 513, 514, 515, 520, 546, 547, 548, 554, 587, 631, 636, 853,
+    873, 989, 990, 993, 995, 1080, 1194, 1433, 1521, 1645, 1646, 1701, 1723, 1812, 1813, 1883, 1900, 1935, 2049, 2123,
+    2152, 2181, 2375, 2376, 2404, 3128, 3260, 3268, 3306, 3389, 3478, 3544, 3702, 4500, 4789, 5060, 5061, 5222, 5228,
+    5246, 5247, 5353, 5355, 5432, 5672, 5683, 5900, 5938, 5985, 5986, 6081, 6379, 6443, 6667, 6697, 6881, 8000, 8008,
+    8080, 8088, 8443, 8883, 8888, 9000, 9042, 9050, 9090, 9092, 9100, 9200, 9418, 11211, 17500, 20000, 27017, 44818,
+    47808, 51820, 57621,
 ];
 
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type FxSet<K> = HashSet<K, BuildHasherDefault<Fx>>;
 
 #[inline]
 fn be16(b: &[u8], i: usize) -> usize {
     ((b[i] as usize) << 8) | b[i + 1] as usize
+}
+
+#[inline]
+fn be32(b: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
 #[inline]
@@ -87,7 +142,7 @@ impl Label {
     fn text(&self) -> String {
         match self {
             Label::S(s) => (*s).to_string(),
-            Label::LinkType(lt) => format!("Link type {}", lt),
+            Label::LinkType(lt) => format!("{}{}", UNREAD, lt),
             Label::EtherType(et) => format!("EtherType 0x{:04x}", et),
         }
     }
@@ -131,19 +186,26 @@ struct Ip {
     dport: [u8; 2],
     l4: usize,
     pend: usize,
+    beyond: usize,
     tcp: bool,
-    ports: bool, // the ports were read from the packet
+    ports: bool,
     vlan: u16,
+    inner: u16,
     bad: bool,
-    outer: bool, // it came through a tunnel between osrc and odst
+    outer: bool,
     osrc: [u8; 17],
     odst: [u8; 17],
-    tid: u32,    // id + 1 of the innermost tunnel that has one both directions share
-    frag: bool,  // it is a fragment
-    later: bool, // ... and not the first one of its datagram
-    fat: usize,  // where the IP header of the fragment is
-    fext: usize, // ... and its IPv6 fragment header (0: it is IPv4)
+    tid: u32,
+    tkind: u8,
+    frag: bool,
+    later: bool,
+    fat: usize,
+    fext: usize,
 }
+
+/// What tells flows apart: protocol, family, the lower address and port, the higher, tunnel id, two VLAN tags.
+type Key = [u8; 46];
+const BARE: usize = 38;
 
 /// What names a fragmented datagram: family, addresses, protocol, id (IPv4 ones are shorter; zeros follow).
 type Fk = [u8; 38];
@@ -163,6 +225,29 @@ fn frag_key(buf: &[u8], h: &Ip) -> Fk {
         fk[34..38].copy_from_slice(&buf[h.fext + 4..h.fext + 8]);
     }
     fk
+}
+
+/// The last hop of a source route still in use among the IPv4 options in [q, stop).
+fn route_end(buf: &[u8], mut q: usize, stop: usize) -> Option<usize> {
+    while q + 1 < stop {
+        let kind = buf[q];
+        if kind == 0 {
+            break;
+        }
+        if kind == 1 {
+            q += 1;
+            continue;
+        }
+        let size = buf[q + 1] as usize;
+        if size < 2 || q + size > stop {
+            break;
+        }
+        if (kind == 131 || kind == 137) && size >= 7 && size & 3 == 3 && buf[q + 2] as usize <= size {
+            return Some(q + size - 4);
+        }
+        q += size;
+    }
+    None
 }
 
 enum Hit {
@@ -251,7 +336,7 @@ fn ppp_inner(buf: &[u8], mut q: usize, end: usize, part: Part) -> Inner {
     }
     let mut pp = buf[q] as usize;
     if pp & 1 != 0 {
-        q += 1; // compressed protocol field
+        q += 1;
     } else {
         if end < q + 2 {
             return None;
@@ -286,7 +371,7 @@ fn ip_tunnel(proto: u8, fam: u8, buf: &[u8], l4: usize, end: usize) -> Inner {
         return if end >= l4 + 4 { Some((0x8847, l4, None)) } else { None };
     }
     if end < l4 + 4 {
-        return None; // GRE
+        return None;
     }
     let g0 = buf[l4];
     let g1 = buf[l4 + 1];
@@ -340,7 +425,7 @@ fn ip_tunnel(proto: u8, fam: u8, buf: &[u8], l4: usize, end: usize) -> Inner {
         return None;
     }
     if g1 & 7 == 1 && gp == 0x880B && g0 & 0x20 != 0 && g0 & 0x10 != 0 {
-        return ppp_inner(buf, l4 + if g1 & 0x80 != 0 { 16 } else { 12 }, end, Part::S("pptp")); // PPTP
+        return ppp_inner(buf, l4 + if g1 & 0x80 != 0 { 16 } else { 12 }, end, Part::S("pptp"));
     }
     None
 }
@@ -354,11 +439,9 @@ fn udp_tunnel(k: u8, to: bool, buf: &[u8], u: usize, end: usize) -> Inner {
         }
         let vni = ((buf[u + 4] as u32) << 16) | ((buf[u + 5] as u32) << 8) | buf[u + 6] as u32;
         if k == 1 {
-            // VXLAN
             return if buf[u] & 0x08 != 0 { eth_inner(buf, u + 8, end, Part::N("vxlan", vni)) } else { None };
         }
         if k == 2 {
-            // VXLAN-GPE
             if buf[u] & 0x08 == 0 {
                 return None;
             }
@@ -370,7 +453,7 @@ fn udp_tunnel(k: u8, to: bool, buf: &[u8], u: usize, end: usize) -> Inner {
             };
         }
         if buf[u] >> 6 != 0 {
-            return None; // Geneve
+            return None;
         }
         let q = u + 8 + (((buf[u] & 0x3F) as usize) << 2);
         let gp = be16(buf, u + 2);
@@ -380,7 +463,6 @@ fn udp_tunnel(k: u8, to: bool, buf: &[u8], u: usize, end: usize) -> Inner {
         return if gp == 0x0800 || gp == 0x86DD { Some((gp, q, Some(Part::N("geneve", vni)))) } else { None };
     }
     if k == 4 {
-        // GTP-U, a G-PDU
         if m < 8 {
             return None;
         }
@@ -420,7 +502,6 @@ fn udp_tunnel(k: u8, to: bool, buf: &[u8], u: usize, end: usize) -> Inner {
         return Some((if v == 4 { 0x0800 } else { 0x86DD }, q, Some(Part::Gtp(teid))));
     }
     if k == 5 {
-        // Teredo: optional authentication and origin
         let mut q = u;
         for _ in 0..2 {
             if end < q + 4 || buf[q] != 0 {
@@ -437,7 +518,6 @@ fn udp_tunnel(k: u8, to: bool, buf: &[u8], u: usize, end: usize) -> Inner {
         return Some((0x86DD, q, Some(Part::S("teredo"))));
     }
     if k == 6 {
-        // L2TPv2 data
         if m < 6 {
             return None;
         }
@@ -466,15 +546,13 @@ fn udp_tunnel(k: u8, to: bool, buf: &[u8], u: usize, end: usize) -> Inner {
         return ppp_inner(buf, q, end, part);
     }
     if k == 7 {
-        // MPLS over UDP
         return if to && m >= 4 { Some((0x8847, u, None)) } else { None };
     }
     if m < 8 || buf[u] != 0 || buf[u + 3] & 0x80 != 0 {
-        return None; // CAPWAP data, not DTLS, not a fragment
+        return None;
     }
     let q = u + (((buf[u + 1] >> 3) as usize) << 2);
     if buf[u + 2] & 1 != 0 {
-        // native frame: only 802.11 is known
         if (buf[u + 2] >> 1) & 0x1F != 1 {
             return None;
         }
@@ -499,6 +577,172 @@ fn udp_tun_kind(port: usize) -> u8 {
         5247 => 8,
         _ => 0,
     }
+}
+
+fn ip_at(buf: &[u8], q: usize, end: usize) -> Result<(usize, usize), Label> {
+    if q >= end {
+        return Err(Label::S("Truncated frame"));
+    }
+    let v = buf[q] >> 4;
+    Ok((
+        if v == 4 {
+            0x0800
+        } else if v == 6 {
+            0x86DD
+        } else {
+            0
+        },
+        q,
+    ))
+}
+
+/// How far into an NFLOG record its packet begins; the length of the record without one.
+fn nflog(buf: &[u8], off: usize, end: usize) -> usize {
+    let mut q = off + 4;
+    for _ in 0..NFLOG_FIELDS {
+        if end < q + 4 {
+            break;
+        }
+        let size = buf[q] as usize | ((buf[q + 1] as usize) << 8);
+        if size < 4 {
+            break;
+        }
+        if buf[q + 2] as usize | ((buf[q + 3] as usize) << 8) == 9 {
+            return q + 4 - off;
+        }
+        q += (size + 3) & !3;
+    }
+    end - off
+}
+
+/// Apple's PKTAP: its own header, then a frame of the link type it names.
+fn pktap(buf: &[u8], off: usize, end: usize) -> Result<(usize, usize), Label> {
+    if end - off < 12 {
+        return Err(Label::S("Truncated frame"));
+    }
+    let q = off + rd32(buf, off, true) as usize;
+    match rd32(buf, off + 8, true) {
+        1 if end < q + 14 => Err(Label::S("Truncated frame")),
+        1 => Ok((be16(buf, q + 12), q + 14)),
+        0 => ip_at(buf, q + 4, end),
+        12 => ip_at(buf, q, end),
+        _ => Err(Label::LinkType(258)),
+    }
+}
+
+/// The less common link types -> (ethertype, offset of what it names), or a label.
+fn rare_link(buf: &[u8], off: usize, end: usize, lt: u32) -> Result<(usize, usize), Label> {
+    let n = end - off;
+    let skip = match lt {
+        9 | 50 | 204 => {
+            return match ppp_inner(buf, off + (lt == 204) as usize, end, Part::S("")) {
+                Some((et, p, _)) => Ok((et, p)),
+                None => Err(Label::S("PPP control")),
+            };
+        }
+        104 | 242 if n < 4 => return Err(Label::S("Truncated frame")),
+        104 => return Ok((be16(buf, off + 2), off + 4)),
+        242 => return Ok((be16(buf, off), off + 4)),
+        10 if n < 21 => return Err(Label::S("Truncated frame")),
+        10 if buf[off + 13..off + 16] != [0xAA, 0xAA, 0x03] => return Err(Label::S("LLC")),
+        10 => return Ok((be16(buf, off + 19), off + 21)),
+        240 if n < 18 => return Err(Label::S("Truncated frame")),
+        240 => return Ok((be16(buf, off + 16), off + 18)),
+        109 => 12,
+        226 => 24,
+        117 if n == 0 => 0,
+        117 => (buf[off] as usize + 3) & !3,
+        239 => nflog(buf, off, end),
+        258 => return pktap(buf, off, end),
+        _ => return Err(Label::LinkType(lt)),
+    };
+    ip_at(buf, off + skip, end)
+}
+
+/// Whether this is a broadcast or multicast address (family, then the address).
+fn to_all(ip: &[u8; 17]) -> bool {
+    if ip[0] == 6 {
+        return ip[1] == 0xFF;
+    }
+    (224..=239).contains(&ip[1]) || ip[1..5] == [0xFF; 4]
+}
+
+fn plural(count: u64) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+fn linktype(network: u32) -> u32 {
+    let lt = network & 0x0FFF_FFFF;
+    if lt > 0xFFFF {
+        lt & 0xFFFF
+    } else {
+        lt
+    }
+}
+
+/// One line for the packets of all link types that are not read, those with most packets by number.
+fn unread_said(mut unread: Vec<(u64, u32)>) -> String {
+    unread.sort_by_key(|&(packets, lt)| (std::cmp::Reverse(packets), lt));
+    let said: Vec<(u64, String)> = unread
+        .iter()
+        .take(UNREAD_SHOWN)
+        .map(|&(packets, lt)| (packets, link_name(lt).map_or(lt.to_string(), |name| format!("{} ({})", lt, name))))
+        .collect();
+    let total: u64 = unread.iter().map(|kind| kind.0).sum();
+    if unread.len() == 1 {
+        return format!("{} packet{} of link type {} not read", total, plural(total), said[0].1);
+    }
+    let mut parts: Vec<String> = said.iter().map(|(packets, kind)| format!("{} of {}", packets, kind)).collect();
+    if unread.len() > UNREAD_SHOWN {
+        parts.push(format!("{} of others", total - said.iter().map(|kind| kind.0).sum::<u64>()));
+    }
+    format!("{} packets of {} link types not read: {}", total, unread.len(), parts.join(", "))
+}
+
+fn link_name(lt: u32) -> Option<&'static str> {
+    Some(match lt {
+        0 => "BSD loopback",
+        1 => "Ethernet",
+        12 | 14 | 101 => "Raw IP",
+        105 => "802.11",
+        108 => "OpenBSD loopback",
+        113 => "Linux cooked",
+        127 => "802.11 radiotap",
+        228 => "Raw IPv4",
+        229 => "Raw IPv6",
+        276 => "Linux cooked v2",
+        9 | 50 | 204 => "PPP",
+        104 => "Cisco HDLC",
+        242 => "IP over InfiniBand",
+        10 => "FDDI",
+        240 => "netANALYZER",
+        109 => "OpenBSD enc",
+        226 => "Solaris ipnet",
+        117 => "pflog",
+        239 => "NFLOG",
+        258 => "PKTAP",
+        6 => "Token Ring",
+        107 => "Frame Relay",
+        119 => "Prism",
+        163 => "AVS",
+        192 => "PPI",
+        187 | 201 | 254 => "Bluetooth",
+        251 | 256 => "Bluetooth LE",
+        189 | 220 | 249 => "USB",
+        195 | 230 => "802.15.4",
+        227 => "CAN",
+        252 => "Wireshark upper PDU",
+        253 => "Netlink",
+        140 => "MTP2",
+        141 => "MTP3",
+        142 => "SCCP",
+        143 => "DOCSIS",
+        _ => return None,
+    })
 }
 
 /// Link and network layers.  Every read is checked against `end`.  Tunnels are opened, so the
@@ -531,14 +775,26 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
             return TRUNCATED;
         }
         let v = buf[off] >> 4;
-        et = if v == 4 { 0x0800 } else if v == 6 { 0x86DD } else { 0 };
+        et = if v == 4 {
+            0x0800
+        } else if v == 6 {
+            0x86DD
+        } else {
+            0
+        };
         p = off;
     } else if lt == 0 || lt == 108 {
         if n < 5 {
             return TRUNCATED;
         }
         let v = buf[off + 4] >> 4;
-        et = if v == 4 { 0x0800 } else if v == 6 { 0x86DD } else { 0 };
+        et = if v == 4 {
+            0x0800
+        } else if v == 6 {
+            0x86DD
+        } else {
+            0
+        };
         p = off + 4;
     } else if lt == 127 || lt == 105 {
         let mut w = off;
@@ -556,22 +812,31 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
             Err(label) => return Hit::L2(label),
         }
     } else {
-        return Hit::L2(Label::LinkType(lt));
+        match rare_link(buf, off, end, lt) {
+            Ok((e, q)) => {
+                et = e;
+                p = q;
+            }
+            Err(label) => return Hit::L2(label),
+        }
     }
 
     let mut vlan: u16 = 0;
+    let mut inner: u16 = 0;
     let mut bad = false;
     let mut outer = false;
     let mut osrc = [0u8; 17];
     let mut odst = [0u8; 17];
     let mut depth = 0usize;
     let mut tid = 0u32;
+    let mut tkind = 0u8;
     let mut frag = false;
     let mut later = false;
     let (mut fat, mut fext) = (0usize, 0usize);
     let mut proto: u8;
     let mut fam: u8;
     let mut pend: usize;
+    let mut beyond = 0usize;
     let mut l4: usize;
     let mut first: bool;
     let mut src = [0u8; 16];
@@ -582,8 +847,11 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
                 if end < p + 4 {
                     return TRUNCATED;
                 }
+                let tag = (be16(buf, p) & 0x0FFF) as u16;
                 if vlan == 0 {
-                    vlan = (be16(buf, p) & 0x0FFF) as u16;
+                    vlan = tag;
+                } else if inner == 0 {
+                    inner = tag;
                 }
                 et = be16(buf, p + 2);
                 p += 4;
@@ -626,14 +894,13 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
                     parts.push(Part::S("mpls"));
                 }
             } else if et == 0x88E7 {
-                // provider backbone: I-TAG, then the customer frame
                 if end < p + 18 {
                     return TRUNCATED;
                 }
                 et = be16(buf, p + 16);
                 p += 18;
                 if parts.len() < TUNNEL_DEPTH {
-                    parts.push(Part::S("pbb")); // the name stops growing, the walk goes on
+                    parts.push(Part::S("pbb"));
                 }
             } else {
                 return Hit::L2(ethertype_label(et));
@@ -655,14 +922,16 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
                 pend = p + tot;
             } else {
                 pend = end;
+                if tot >= ihl {
+                    beyond = p + tot - end;
+                }
                 if tot != 0 && (tot < ihl || !snap) {
-                    bad = true; // 0 is what segmentation offload leaves
+                    bad = true;
                 }
             }
             mf = buf[p + 6] & 0x20 != 0;
             first = ((((buf[p + 6] & 0x1F) as usize) << 8) | buf[p + 7] as usize) == 0;
             if (mf || !first) && !frag {
-                // a fragment: addresses, protocol and id name its datagram
                 frag = true;
                 fat = p;
                 later = !first;
@@ -671,10 +940,10 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
             src = [0u8; 16];
             dst = [0u8; 16];
             src[..4].copy_from_slice(&buf[p + 12..p + 16]);
-            dst[..4].copy_from_slice(&buf[p + 16..p + 20]);
+            let to = if ihl > 20 { route_end(buf, p + 20, l4.min(end)).unwrap_or(p + 16) } else { p + 16 };
+            dst[..4].copy_from_slice(&buf[to..to + 4]);
             fam = 4;
             if proto == 51 && first && end >= l4 + 12 {
-                // authentication header
                 let next = buf[l4];
                 l4 += (buf[l4 + 1] as usize + 2) << 2;
                 proto = next;
@@ -692,6 +961,9 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
                 pend = p + 40 + plen;
             } else {
                 pend = end;
+                if plen != 0 {
+                    beyond = p + 40 + plen - end;
+                }
                 if plen != 0 && !snap {
                     bad = true;
                 }
@@ -746,7 +1018,6 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
             pend = end;
         }
 
-        // ---- something inside?
         if proto == 6 || !first {
             break;
         }
@@ -782,10 +1053,9 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
         }
         let Some((et2, p2, part)) = got else { break };
         if mf {
-            snap = true; // the first fragment of more: what is inside is cut short
+            snap = true;
         }
         if et2 == 0x0800 {
-            // an inner header has to look like one
             if end < p2 + 20 || buf[p2] >> 4 != 4 || buf[p2] & 15 < 5 {
                 break;
             }
@@ -811,7 +1081,12 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
         if let Some(part) = part {
             if let Part::N(kind, id) = part {
                 if kind == "vxlan" || kind == "geneve" || kind == "gre" {
-                    tid = id.saturating_add(1); // an id both directions share: part of the flow's key
+                    tid = id.saturating_add(1);
+                    tkind = match kind {
+                        "vxlan" => 1,
+                        "geneve" => 2,
+                        _ => 3,
+                    };
                 }
             }
             parts.push(part);
@@ -827,8 +1102,32 @@ fn dissect(buf: &[u8], off: usize, end: usize, lt: u32, mut snap: bool, parts: &
         sport.copy_from_slice(&buf[l4..l4 + 2]);
         dport.copy_from_slice(&buf[l4 + 2..l4 + 4]);
     }
-    let tcp = proto == 6 && first && end >= l4 + 20;
-    Hit::Ip(Ip { proto, fam, src, dst, sport, dport, l4, pend, tcp, ports, vlan, bad, outer, osrc, odst, tid, frag, later, fat, fext })
+    let tcp = proto == 6 && first && end >= l4 + 14;
+    Hit::Ip(Ip {
+        proto,
+        fam,
+        src,
+        dst,
+        sport,
+        dport,
+        l4,
+        pend,
+        beyond,
+        tcp,
+        ports,
+        vlan,
+        inner,
+        bad,
+        outer,
+        osrc,
+        odst,
+        tid,
+        tkind,
+        frag,
+        later,
+        fat,
+        fext,
+    })
 }
 
 /// Decoded DNS name, its labels joined by '.', into `out` -> position after the name.
@@ -892,23 +1191,159 @@ fn has(data: &[u8], needle: &[u8]) -> bool {
     find(data, needle).is_some()
 }
 
-/// A line of `data` starts with `start` (lower case), whatever its own case.  Not the first line.
-fn line_starts(data: &[u8], start: &[u8]) -> bool {
-    let mut from = 0;
-    while let Some(i) = data[from..].iter().position(|&c| c == b'\n') {
-        let at = from + i + 1;
-        if data.len() >= at + start.len() && data[at..at + start.len()].eq_ignore_ascii_case(start) {
-            return true;
-        }
-        from = at;
+fn span(seconds: f64) -> String {
+    if seconds < 0.001 {
+        return "under 1 ms".to_string();
     }
-    false
+    if seconds < 1.0 {
+        return format!("{} ms", (seconds * 1000.0) as u64);
+    }
+    for (unit, size, below) in
+        [("s", 1.0, 120.0), ("min", 60.0, 7200.0), ("h", 3600.0, 172800.0), ("days", 86400.0, 63072000.0)]
+    {
+        if seconds < below {
+            return format!("{} {}", (seconds / size) as u64, unit);
+        }
+    }
+    format!("{} years", (seconds / 31536000.0) as u64)
+}
+
+fn password_field(body: &[u8]) -> bool {
+    body.split(|&c| c == b'&').any(|field| {
+        let key = field.split(|&c| c == b'=').next().unwrap_or(field).to_ascii_lowercase();
+        has(&key, b"pass") || has(&key, b"pwd")
+    })
+}
+
+fn starts_lower(line: &[u8], start: &[u8]) -> bool {
+    line.len() >= start.len() && line[..start.len()].eq_ignore_ascii_case(start)
+}
+
+fn form_type(line: &[u8]) -> bool {
+    let stop = line.iter().position(|&c| c == b'\n').unwrap_or(line.len());
+    has(&line[..stop].to_ascii_lowercase(), b"x-www-form-urlencoded")
+}
+
+fn request_login(data: &[u8], head: Option<usize>) -> u8 {
+    let lines = &data[..head.unwrap_or(data.len())];
+    let mut form = None;
+    let mut from = 0;
+    while let Some(i) = lines[from..].iter().position(|&c| c == b'\n') {
+        from += i + 1;
+        let line = &lines[from..];
+        if starts_lower(line, b"authorization: basic ") || starts_lower(line, b"proxy-authorization: basic ") {
+            return HAS_LOGIN;
+        }
+        if form.is_none() && starts_lower(line, b"content-type:") {
+            form = Some(form_type(line));
+        }
+    }
+    let Some(i) = head else { return NO_LOGIN };
+    if form != Some(true) {
+        return NO_LOGIN;
+    }
+    let body = &data[i..data.len().min(i + LOGIN_HEAD)];
+    let body = &body[body.iter().take_while(|&&c| c == b'\r' || c == b'\n').count()..];
+    if body.is_empty() {
+        FORM_AWAITED
+    } else if password_field(body) {
+        HAS_LOGIN
+    } else {
+        NO_LOGIN
+    }
 }
 
 fn http_start(p: &[u8]) -> bool {
     const METHODS: [&[u8]; 9] =
         [b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE "];
     METHODS.iter().any(|m| p.starts_with(m))
+}
+
+/// An alert or change-cipher-spec record as it is sent in the clear.
+fn prelude(kind: u8, length: usize) -> bool {
+    (kind == 21 && length == 2) || (kind == 20 && length == 1)
+}
+
+/// 1 or 2 where a TLS record with a ClientHello or a ServerHello starts, else 0.
+fn hello_at(p: &[u8]) -> u8 {
+    if p.len() < 6 || p[0] != 0x16 || p[1] != 3 {
+        return 0;
+    }
+    let kind = p[5];
+    if (1..=16640).contains(&be16(p, 3)) && (kind == 1 || kind == 2) {
+        kind
+    } else {
+        0
+    }
+}
+
+fn tls_opening(p: &[u8]) -> u8 {
+    let n = p.len();
+    if n > 1 && p[1] != 3 {
+        return NEITHER;
+    }
+    if n < 6 {
+        return UNDECIDED;
+    }
+    let length = be16(p, 3);
+    let hello =
+        if p[0] != 0x16 { prelude(p[0], length) } else { 0 < length && length <= 16640 && (p[5] == 1 || p[5] == 2) };
+    if hello {
+        TLS_HELLO
+    } else {
+        NEITHER
+    }
+}
+
+/// A request line by its shape: method, target, HTTP/1.x.
+fn http_opening(p: &[u8]) -> u8 {
+    if http_start(p) {
+        return HTTP_HEAD;
+    }
+    let end = p.len();
+    let q = p.iter().take(METHOD_LEN + 1).take_while(|&&c| c.is_ascii_uppercase() || c == b'_').count();
+    if q > METHOD_LEN {
+        return NEITHER;
+    }
+    if q == end {
+        return UNDECIDED;
+    }
+    if q == 0 || p[q] != b' ' {
+        return NEITHER;
+    }
+    let Some(at) = p[q..end.min(HTTP_CAP)].iter().position(|&c| c == b'\n') else {
+        return if end < HTTP_CAP { UNDECIDED } else { NEITHER };
+    };
+    let mut e = q + at;
+    if p[e - 1] == b'\r' {
+        e -= 1;
+    }
+    if e - q >= 11 && (&p[e - 9..e] == b" HTTP/1.0" || &p[e - 9..e] == b" HTTP/1.1") {
+        HTTP_HEAD
+    } else {
+        NEITHER
+    }
+}
+
+/// What the first bytes of a direction begin: TLS_HELLO, HTTP_HEAD, NEITHER, or UNDECIDED while too few.
+fn opening(p: &[u8]) -> u8 {
+    match p[0] {
+        0x14..=0x16 => tls_opening(p),
+        b'A'..=b'Z' => http_opening(p),
+        _ => NEITHER,
+    }
+}
+
+/// Where the request line and headers end, None while the blank line has not come; lines end in LF or CR LF.
+fn head_end(data: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let i = from + data[from..].iter().position(|&c| c == b'\n')?;
+        from = i + 1;
+        if data[from..].starts_with(b"\n") || data[from..].starts_with(b"\r\n") {
+            return Some(if i > 0 && data[i - 1] == b'\r' { i - 1 } else { i });
+        }
+    }
 }
 
 /// One flow.  What every packet touches comes first, so it sits in one cache line.
@@ -927,7 +1362,7 @@ struct Rec {
     mark: u8,
     log: u8,
     l2: bool,
-    qn: u8, // datagrams of a QUIC flow still to be looked at
+    qn: u8,
     plo: u16,
     phi: u16,
     tlsv: u16,
@@ -948,21 +1383,150 @@ struct Rec {
     tb: u32,
     tid: u32,
     ack: [u64; 2],
+    isn: [u32; 2],
+    later: u8,
+    asks: u8,
+    asked: u32,
+    nxt: [u32; 2],
+    gap: [u32; 2],
+    gap_end: [u32; 2],
+    track: u8,
+    end: u8,
+    retr: u64,
+    base: [u32; 2],
+    acked: [u32; 2],
+}
+
+impl Rec {
+    /// Count a segment that repeats bytes of its direction, and a gap until it is filled from its start.
+    #[inline]
+    fn sequence(&mut self, d: usize, seq: u32, n: u32) {
+        let end = seq.wrapping_add(n);
+        let state = self.track;
+        if state & (DATA_SEEN << d) == 0 {
+            self.track = state | ((DATA_SEEN | NEXT_KNOWN) << d);
+            if state & (NEXT_KNOWN << d) == 0 {
+                self.nxt[d] = end;
+                self.base[d] = seq;
+                return;
+            }
+        }
+        let nxt = self.nxt[d];
+        let ahead = seq.wrapping_sub(nxt);
+        if ahead == 0 {
+            self.nxt[d] = end;
+            return;
+        }
+        if ahead < SEQ_HALF {
+            self.gap[d] = nxt;
+            self.gap_end[d] = seq;
+            self.track |= GAP_OPEN << d;
+            self.retr += 1;
+            self.nxt[d] = end;
+            return;
+        }
+        if seq.wrapping_sub(self.base[d]) >= SEQ_HALF {
+            self.base[d] = seq;
+        }
+        let mut new = false;
+        if self.track & (GAP_OPEN << d) != 0 {
+            let (gap, gap_end) = (self.gap[d], self.gap_end[d]);
+            if seq != gap {
+                new = seq.wrapping_sub(gap) < gap_end.wrapping_sub(gap);
+            } else if end.wrapping_sub(gap_end) < SEQ_HALF {
+                new = true;
+                self.track &= !(GAP_OPEN << d);
+                self.retr -= 1;
+            } else {
+                new = true;
+                self.gap[d] = end;
+            }
+        }
+        if !new && (n > 1 || ahead != u32::MAX) {
+            self.retr += 1;
+        }
+        let past = end.wrapping_sub(nxt);
+        if past != 0 && past < SEQ_HALF {
+            self.nxt[d] = end;
+        }
+    }
+
+    /// A stream that was taken to begin before the capture has its SYN after all.
+    fn syn_seen(&mut self) {
+        for w in self.w.iter_mut() {
+            if (LOOKING..DNS_NEXT).contains(w) {
+                *w = 2;
+            }
+        }
+    }
+
+    /// How a TCP stream listed from direction `x` ended, as written to ending.u8.
+    fn ending(&self, x: usize, y: usize) -> u8 {
+        if self.proto != 6 || self.fl[0] | self.fl[1] == 0 {
+            return NOT_TCP;
+        }
+        let asked = (self.syn >> x) & 1 != 0 && self.fl[x] & 0x10 == 0;
+        if self.end == 0 {
+            return if asked && self.pk[y] == 0 { UNANSWERED } else { OPEN };
+        }
+        if self.end == CLOSED {
+            return CLOSED;
+        }
+        if (self.end - CLIENT_RESET) as usize == x {
+            return CLIENT_RESET;
+        }
+        if asked && (self.syn >> (2 + y)) & 1 == 0 {
+            REFUSED
+        } else {
+            SERVER_RESET
+        }
+    }
 }
 
 struct Stream {
     next: u32,
     data: Vec<u8>,
     kind: u8,
+    held: Vec<(u32, Vec<u8>)>,
+}
+
+struct Ahead {
+    seq: u32,
+    data: Vec<u8>,
+    sp: usize,
+    dp: usize,
+}
+
+impl Stream {
+    /// Append the kept segments that now follow on, drop those that lie behind.
+    fn join_held(&mut self) {
+        let mut moved = true;
+        while moved && !self.held.is_empty() {
+            moved = false;
+            for i in 0..self.held.len() {
+                let diff = self.held[i].0.wrapping_sub(self.next);
+                if diff == 0 || diff >= 0x8000_0000 {
+                    let (seq, seg) = self.held.remove(i);
+                    if diff == 0 {
+                        self.data.extend_from_slice(&seg);
+                        self.next = seq.wrapping_add(seg.len() as u32);
+                    }
+                    moved = true;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Ssh {
-    hist: [Vec<(u32, u32)>; 2], // (payload length, packets), at most SSH_WINDOW packets in all
+    hist: [Vec<(u32, u32)>; 2],
     n: [u64; 2],
     ack: [u64; 2],
     frozen: bool,
     kex: [Kex; 2],
+    after_banner: [u32; 2],
 }
 
 /// MD5 of the name lists of a key exchange message, as a client's and as a server's.
@@ -984,11 +1548,10 @@ fn kexinit(s: &mut Ssh, d: usize, data: &[u8], banner: bool) -> bool {
     let n = data.len();
     let mut p = 0;
     if banner {
-        let Some(at) = data.iter().position(|&c| c == b'\n') else { return n > 512 }; // the banner is one short line
+        let Some(at) = data.iter().position(|&c| c == b'\n') else { return n > 512 };
         p = at + 1;
     }
     for _ in 0..4 {
-        // ignore and debug messages may come first
         if n - p < 6 {
             return false;
         }
@@ -1002,7 +1565,7 @@ fn kexinit(s: &mut Ssh, d: usize, data: &[u8], banner: bool) -> bool {
         let kind = data[p + 5];
         let stop = (p + 4 + ln).saturating_sub(data[p + 4] as usize);
         if kind == 20 {
-            let mut q = p + 22; // after the cookie
+            let mut q = p + 22;
             let mut lists: [&[u8]; 8] = [&[]; 8];
             for list in lists.iter_mut() {
                 if q + 4 > stop {
@@ -1039,7 +1602,7 @@ fn kexinit(s: &mut Ssh, d: usize, data: &[u8], banner: bool) -> bool {
 
 struct Scanner {
     max_flows: usize,
-    flows: FxMap<[u8; 42], u32>,
+    flows: FxMap<Key, u32>,
     l2: HashMap<Label, u32>,
     recs: Vec<Rec>,
     labels: Vec<String>,
@@ -1076,16 +1639,29 @@ struct Scanner {
     tl_cur: [u64; 2],
     tl_valid: bool,
     streams: FxMap<u64, Stream>,
+    ahead: FxMap<u64, Vec<Ahead>>,
     ssh: FxMap<u32, Ssh>,
-    quics: FxMap<u32, Box<quic::Hello>>, // flow -> the hellos of its Initial packets, as far as they are known
-    frags: FxMap<Fk, (u32, u8, f64)>, // datagram -> (flow, direction, time) of its first fragment
-    wait: FxMap<Fk, (u64, Vec<Waiting>)>, // datagram -> its fragments that came before the first
-    wait_order: VecDeque<(Fk, u64)>, // the datagrams of `wait`, oldest first (and some that left it)
+    quics: FxMap<u32, Box<quic::Hello>>,
+    frags: FxMap<Fk, (u32, u8, f64)>,
+    wait: FxMap<Fk, (u64, Vec<Waiting>)>,
+    wait_order: VecDeque<(Fk, u64)>,
     wait_serial: u64,
     waiting: usize,
+    halves: FxMap<[u8; 43], (u32, Key)>,
+    pairs: FxMap<u32, [Key; 2]>,
+    undescribed: u64,
+    appended: u64,
     names: FxMap<[u8; 17], Vec<(String, u64)>>,
+    names_full: bool,
+    name_bytes: usize,
+    ask_bytes: usize,
     queries: FxMap<String, u64>,
     nx: FxMap<String, u64>,
+    ask_ids: FxMap<String, u32>,
+    ask_names: Vec<String>,
+    asked: FxSet<(u32, u32)>,
+    asks: Vec<(u32, u32)>,
+    asks_cut: u64,
     overflow_packets: u64,
     warnings: Vec<String>,
     truncated: bool,
@@ -1098,11 +1674,16 @@ struct Scanner {
     app: Option<String>,
     os: Option<String>,
     hw: Option<String>,
+    comment: Option<String>,
+    drops: [u64; 2],
     pcap: Option<(bool, bool, usize)>,
     bytes: u64,
     first_ts: Option<f64>,
     last_ts: Option<f64>,
-    last_key: [u8; 42],
+    prev_ts: f64,
+    backwards: u64,
+    back_step: f64,
+    last_key: Key,
     last_fid: u32,
     last_valid: bool,
     size: u64,
@@ -1131,9 +1712,9 @@ impl Scanner {
             parts: Vec::new(),
             last_parts: Vec::new(),
             last_tun: 0,
-            last_ends: ([0u8; 17], [0u8; 17]), // family 0: no address is like it
+            last_ends: ([0u8; 17], [0u8; 17]),
             last_end_ids: (0, 0),
-            last_t: [0xFF; 43], // an options length no header has
+            last_t: [0xFF; 43],
             last_t_id: 0,
             hs: Vec::new(),
             qname: Vec::new(),
@@ -1151,6 +1732,7 @@ impl Scanner {
             tl_cur: [0, 0],
             tl_valid: false,
             streams: FxMap::default(),
+            ahead: FxMap::default(),
             ssh: FxMap::default(),
             quics: FxMap::default(),
             frags: FxMap::default(),
@@ -1158,9 +1740,21 @@ impl Scanner {
             wait_order: VecDeque::new(),
             wait_serial: 0,
             waiting: 0,
+            halves: FxMap::default(),
+            pairs: FxMap::default(),
+            undescribed: 0,
+            appended: 0,
             names: FxMap::default(),
+            names_full: false,
+            name_bytes: 0,
+            ask_bytes: 0,
             queries: FxMap::default(),
             nx: FxMap::default(),
+            ask_ids: FxMap::default(),
+            ask_names: Vec::new(),
+            asked: FxSet::default(),
+            asks: Vec::new(),
+            asks_cut: 0,
             overflow_packets: 0,
             warnings: Vec::new(),
             truncated: false,
@@ -1173,11 +1767,16 @@ impl Scanner {
             app: None,
             os: None,
             hw: None,
+            comment: None,
+            drops: [0; 2],
             pcap: None,
             bytes: 0,
             first_ts: None,
             last_ts: None,
-            last_key: [0u8; 42],
+            prev_ts: f64::NEG_INFINITY,
+            backwards: 0,
+            back_step: 0.0,
+            last_key: [0u8; 46],
             last_fid: 0,
             last_valid: false,
             size,
@@ -1241,6 +1840,18 @@ impl Scanner {
             tb: 0,
             tid: 0,
             ack: [0; 2],
+            isn: [0; 2],
+            later: 0,
+            asks: 0,
+            asked: 0,
+            nxt: [0; 2],
+            gap: [0; 2],
+            gap_end: [0; 2],
+            track: 0,
+            end: 0,
+            retr: 0,
+            base: [0; 2],
+            acked: [0; 2],
         });
         fid
     }
@@ -1250,7 +1861,6 @@ impl Scanner {
         if h.vlan == 0 && parts.is_empty() && !h.outer {
             return;
         }
-        // flows that follow each other tend to come through the same tunnel
         let tun = if parts.is_empty() {
             0
         } else if self.last_parts.as_slice() == parts {
@@ -1280,10 +1890,9 @@ impl Scanner {
         r.tid = h.tid;
     }
 
-    /// The flow key: protocol, family, the lower address and port, the higher, the tunnel id.
     /// -> (key, the packet goes from the higher to the lower)
-    fn key(h: &Ip) -> ([u8; 42], usize) {
-        let mut key = [0u8; 42];
+    fn key(h: &Ip) -> (Key, usize) {
+        let mut key = [0u8; 46];
         key[0] = h.proto;
         key[1] = h.fam;
         let d = if (h.src, h.sport) <= (h.dst, h.dport) {
@@ -1299,12 +1908,14 @@ impl Scanner {
             key[36..38].copy_from_slice(&h.sport);
             1
         };
-        key[38..].copy_from_slice(&h.tid.to_be_bytes()); // the same addresses in another tunnel are other hosts
+        key[38..42].copy_from_slice(&h.tid.to_be_bytes());
+        key[42..44].copy_from_slice(&h.vlan.to_be_bytes());
+        key[44..].copy_from_slice(&h.inner.to_be_bytes());
         (key, d)
     }
 
     /// A flow for the addresses and ports of `h`, which is known not to have one.
-    fn open(&mut self, key: [u8; 42], h: &Ip, parts: &[Part], ts: f64, d: usize) -> u32 {
+    fn open(&mut self, key: Key, h: &Ip, parts: &[Part], ts: f64, d: usize) -> u32 {
         let mut a = [0u8; 17];
         a[0] = h.fam;
         a[1..].copy_from_slice(&h.src);
@@ -1322,13 +1933,120 @@ impl Scanner {
         fid
     }
 
+    /// What the two directions of a stream share: TCP proves the rest, other traffic has the same tunnel id.
+    fn half(key: &Key, h: &Ip) -> [u8; 43] {
+        let mut half = [0u8; 43];
+        half[..BARE].copy_from_slice(&key[..BARE]);
+        half[BARE] = h.tkind;
+        if h.proto != 6 {
+            half[BARE + 1..].copy_from_slice(&key[BARE..BARE + 4]);
+        }
+        half
+    }
+
+    fn scoped(key: &Key) -> bool {
+        key[BARE..] != [0u8; 8]
+    }
+
+    /// A new stream under a tunnel id or a VLAN: its other direction may come under another one.
+    fn lone(&mut self, key: &Key, h: &Ip, fid: u32) {
+        if self.halves.len() >= HALF_MAX {
+            self.halves.clear();
+        }
+        self.halves.insert(Scanner::half(key, h), (fid, *key));
+    }
+
+    /// The live one-way stream lacks direction `d`; a TCP segment of it and the stream acknowledge each other.
+    fn answers(&self, fid: u32, d: usize, ts: f64, buf: &[u8], l4: usize, tcp: bool) -> bool {
+        let r = &self.recs[fid as usize];
+        if r.pk[d] != 0 || ts - r.t1 > IDLE {
+            return false;
+        }
+        if !tcp {
+            return true;
+        }
+        let e = 1 - d;
+        if buf[l4 + 13] & 0x10 != 0 && r.track & (NEXT_KNOWN << e) != 0 {
+            return r.nxt[e].wrapping_sub(be32(buf, l4 + 8)) <= r.nxt[e].wrapping_sub(r.base[e]);
+        }
+        if r.track & (ACK_KNOWN << e) != 0 {
+            return be32(buf, l4 + 4).wrapping_sub(r.acked[e]).wrapping_add(SEQ_NEAR) <= 2 * SEQ_NEAR;
+        }
+        false
+    }
+
+    /// The live stream under another VLAN, for TCP also another tunnel id, that this packet answers.
+    fn other_half(&mut self, key: Key, h: &Ip, d: usize, ts: f64, buf: &[u8]) -> Option<u32> {
+        let half = Scanner::half(&key, h);
+        let (fid, own) = match self.halves.get(&half) {
+            Some(&(fid, own)) if self.answers(fid, d, ts, buf, h.l4, h.tcp) => {
+                self.halves.remove(&half);
+                (fid, own)
+            }
+            _ if h.tkind == 0 && Scanner::scoped(&key) => {
+                let mut bare = key;
+                bare[BARE..].fill(0);
+                let fid = *self.flows.get(&bare)?;
+                if !self.answers(fid, d, ts, buf, h.l4, h.tcp) {
+                    return None;
+                }
+                (fid, bare)
+            }
+            _ => return None,
+        };
+        self.flows.insert(key, fid);
+        self.pairs.insert(fid, [key, own]);
+        Some(fid)
+    }
+
+    /// A stream under a tunnel id or a VLAN got its other direction under the same one.
+    fn met(&mut self, key: &Key, h: &Ip, fid: u32) {
+        let half = Scanner::half(key, h);
+        if self.halves.get(&half).map_or(false, |e| e.0 == fid) {
+            self.halves.remove(&half);
+        }
+    }
+
+    /// The stream that follows `was` is listed under every tunnel id and VLAN `was` had.
+    fn renew(&mut self, key: &Key, h: &Ip, was: u32, fid: u32) {
+        match self.pairs.remove(&was) {
+            Some(both) => {
+                self.flows.insert(both[0], fid);
+                self.flows.insert(both[1], fid);
+                self.pairs.insert(fid, both);
+            }
+            None if Scanner::scoped(key) => self.lone(key, h, fid),
+            None => {}
+        }
+    }
+
+    /// A SYN on a stream that has ended or carried data, when it is not the late start of what this side sent.
+    fn reopened(r: &Rec, d: usize, buf: &[u8], l4: usize) -> bool {
+        let ended = (r.fl[0] | r.fl[1]) & 0x05 != 0;
+        if !ended && r.w[0] == 0 && r.w[1] == 0 {
+            return false;
+        }
+        let seq = be32(buf, l4 + 4);
+        if (r.syn >> d) & 1 != 0 {
+            return ended || r.isn[d] != seq;
+        }
+        let lowest = if r.track & (NEXT_KNOWN << d) != 0 {
+            r.base[d]
+        } else if r.track & (ACK_KNOWN << (1 - d)) != 0 {
+            r.acked[1 - d]
+        } else {
+            return true;
+        };
+        lowest.wrapping_sub(seq).wrapping_sub(1) >= SEQ_NEAR
+    }
+
     /// The first fragment of this datagram is not coming: its other fragments are a flow without ports.
     fn give_up(&mut self, fk: &Fk) {
         let Some((_, w)) = self.wait.remove(fk) else { return };
         self.waiting -= w.len();
         for item in w {
             let h = &item.ip;
-            let (key, mut d) = Scanner::key(h); // such a fragment has no ports
+            let (key, mut d) = Scanner::key(h);
             let fid = match self.flows.get(&key) {
                 Some(fid) => *fid,
                 None if self.recs.len() >= self.max_flows => {
@@ -1366,23 +2084,26 @@ impl Scanner {
     }
 
     fn add_name(&mut self, ip: [u8; 17], name: String) {
+        let room = self.name_bytes + name.len() <= MAX_NAME_BYTES;
+        let named = self.names.len();
         match self.names.get_mut(&ip) {
-            None => {
-                if self.names.len() < MAX_NAMED_IPS {
-                    self.names.insert(ip, vec![(name, 1)]);
-                }
+            None if named < MAX_NAMED_IPS && room => {
+                self.name_bytes += name.len();
+                self.names.insert(ip, vec![(name, 1)]);
             }
+            None => self.names_full = true,
             Some(d) => {
                 if let Some(e) = d.iter_mut().find(|e| e.0 == name) {
                     e.1 += 1;
-                } else if d.len() < 8 {
+                } else if d.len() < 8 && room {
+                    self.name_bytes += name.len();
                     d.push((name, 1));
+                } else if d.len() < 8 {
+                    self.names_full = true;
                 }
             }
         }
     }
-
-    // -- timeline ---------------------------------------------------------------------------
 
     fn tl_flush(&mut self) {
         if self.tl_valid {
@@ -1410,8 +2131,8 @@ impl Scanner {
         }
         self.tl_flush();
         self.tl_key = k;
-        if !self.timeline.contains_key(&k) {
-            self.timeline.insert(k, [0, 0]);
+        if let Entry::Vacant(slot) = self.timeline.entry(k) {
+            slot.insert([0, 0]);
             if self.timeline.len() > TIMELINE_MAX {
                 self.coarsen();
                 self.tl_key = k.div_euclid(10);
@@ -1431,9 +2152,16 @@ impl Scanner {
         self.tl_scale /= 10.0;
     }
 
-    // -- one packet ---------------------------------------------------------------------------
-
-    fn packet(&mut self, buf: &[u8], off: usize, end: usize, wlen: u64, ts: f64, lt: u32, file_off: u64) -> io::Result<()> {
+    fn packet(
+        &mut self,
+        buf: &[u8],
+        frame: Range<usize>,
+        wlen: u64,
+        ts: f64,
+        lt: u32,
+        file_off: u64,
+    ) -> io::Result<()> {
+        let (off, end) = (frame.start, frame.end);
         self.tl_add(ts, wlen);
         self.bytes += wlen;
         if self.first_ts.map_or(true, |v| ts < v) {
@@ -1442,6 +2170,13 @@ impl Scanner {
         if self.last_ts.map_or(true, |v| ts > v) {
             self.last_ts = Some(ts);
         }
+        if ts < self.prev_ts {
+            self.backwards += 1;
+            if self.prev_ts - ts > self.back_step {
+                self.back_step = self.prev_ts - ts;
+            }
+        }
+        self.prev_ts = ts;
         let snap = ((end - off) as u64) < wlen;
         let mut d = 0usize;
         let mut ip: Option<Ip> = None;
@@ -1450,7 +2185,6 @@ impl Scanner {
         let fid = match hit {
             Hit::L2(label) => self.l2_flow(label, ts),
             Hit::Ip(h) if h.later => {
-                // A fragment that is not the first of its datagram has no ports: it goes where the first went.
                 let fk = frag_key(buf, &h);
                 match self.frags.get(&fk) {
                     Some(&(fid, dir, t)) if ts - t >= -FRAG_TIME && ts - t <= FRAG_TIME => {
@@ -1459,7 +2193,6 @@ impl Scanner {
                         fid
                     }
                     _ => {
-                        // the first has not come yet: wait for it
                         if self.waiting >= FRAG_WAIT {
                             while let Some((fk, serial)) = self.wait_order.pop_front() {
                                 if self.wait.get(&fk).map_or(false, |e| e.0 == serial) {
@@ -1476,7 +2209,8 @@ impl Scanner {
                                 self.wait.insert(fk, (self.wait_serial, vec![item]));
                                 if self.wait_order.len() > 2 * self.wait.len() + 1024 {
                                     let wait = &self.wait;
-                                    self.wait_order.retain(|(fk, serial)| wait.get(fk).map_or(false, |e| e.0 == *serial));
+                                    self.wait_order
+                                        .retain(|(fk, serial)| wait.get(fk).map_or(false, |e| e.0 == *serial));
                                 }
                                 self.wait_order.push_back((fk, self.wait_serial));
                             }
@@ -1497,29 +2231,45 @@ impl Scanner {
                 } else {
                     self.flows.get(&key).copied()
                 };
+                let scoped = Scanner::scoped(&key);
+                let found = match found {
+                    None if (h.tcp || h.proto != 6) && (scoped || !self.halves.is_empty()) => {
+                        self.other_half(key, &h, d, ts, buf)
+                    }
+                    found => found,
+                };
                 let mut known = true;
                 let fid = match found {
                     Some(mut fid) => {
-                        // The same addresses and ports again: still the same conversation?  TCP
-                        // starts a new one with a SYN once the old one was closed (FIN/RST) or
-                        // went quiet; everything else after IDLE seconds of silence.
+                        if scoped && self.recs[fid as usize].pk[d] == 0 {
+                            self.met(&key, &h, fid);
+                        }
                         let r = &self.recs[fid as usize];
+                        let mut first = d as u8;
                         let again = if h.tcp {
-                            let f = buf[h.l4 + 13];
-                            f & 0x12 == 0x02 && ((r.fl[0] | r.fl[1]) & 0x05 != 0 || ts - r.t1 > IDLE)
+                            buf[h.l4 + 13] & 0x12 == 0x02 && (ts - r.t1 > IDLE || Scanner::reopened(r, d, buf, h.l4))
+                        } else if h.proto == 6 {
+                            false
                         } else {
+                            first = r.first;
                             ts - r.t1 > IDLE
                         };
                         if again && self.recs.len() < self.max_flows {
                             let (ip, proto, plo, phi) = (r.ip, r.proto, r.plo, r.phi);
-                            fid = self.new_rec(ts, d as u8);
+                            let was = fid;
+                            fid = self.new_rec(ts, first);
                             let n = &mut self.recs[fid as usize];
                             n.ip = ip;
                             n.proto = proto;
                             n.plo = plo;
                             n.phi = phi;
                             self.tag(fid, &h, &parts);
+                            if first as usize != d {
+                                let n = &mut self.recs[fid as usize];
+                                std::mem::swap(&mut n.ta, &mut n.tb);
+                            }
                             self.flows.insert(key, fid);
+                            self.renew(&key, &h, was, fid);
                         }
                         if h.bad {
                             self.recs[fid as usize].mark |= DAMAGED;
@@ -1534,6 +2284,9 @@ impl Scanner {
                     }
                     None => {
                         let fid = self.open(key, &h, &parts, ts, d);
+                        if scoped && (h.tcp || h.proto != 6) {
+                            self.lone(&key, &h, fid);
+                        }
                         if h.bad {
                             self.recs[fid as usize].mark |= DAMAGED;
                         }
@@ -1541,7 +2294,6 @@ impl Scanner {
                     }
                 };
                 if h.frag {
-                    // the first fragment: the others go where it went
                     self.recs[fid as usize].mark |= FRAGMENTED;
                     if self.frags.len() >= FRAG_MAX {
                         self.frags.clear();
@@ -1550,7 +2302,6 @@ impl Scanner {
                     self.frags.insert(fk, (fid, d as u8, ts));
                     if self.waiting != 0 {
                         if let Some((_, w)) = self.wait.remove(&fk) {
-                            // ... and so do those that came before it
                             self.waiting -= w.len();
                             let r = &mut self.recs[fid as usize];
                             for item in w {
@@ -1599,14 +2350,48 @@ impl Scanner {
         if h.tcp {
             let flags = buf[l4 + 13];
             self.recs[fi].fl[d] |= flags;
+            if flags & 0x10 != 0 && self.recs[fi].track & (NEXT_KNOWN << (1 - d)) == 0 {
+                let r = &mut self.recs[fi];
+                r.acked[d] = be32(buf, l4 + 8);
+                r.track |= ACK_KNOWN << d;
+            }
+            if flags & 0x05 != 0 && self.recs[fi].end == 0 {
+                let r = &mut self.recs[fi];
+                if flags & 0x04 != 0 {
+                    r.end = CLIENT_RESET + d as u8;
+                } else if r.fl[1 - d] & 0x01 != 0 {
+                    r.end = CLOSED;
+                }
+            }
             if flags & 0x02 != 0 {
+                let isn = be32(buf, l4 + 4);
+                let r = &mut self.recs[fi];
+                if r.track & (DATA_SEEN << d) == 0 {
+                    r.track |= NEXT_KNOWN << d;
+                    r.nxt[d] = isn.wrapping_add(1);
+                    r.base[d] = r.nxt[d];
+                }
+                if r.syn & (5 << d) == 0 {
+                    self.late_start(fi, d, isn);
+                }
+                let r = &mut self.recs[fi];
                 if flags & 0x10 == 0 {
-                    self.recs[fi].syn |= 1 << d;
-                    if self.recs[fi].ja4t == 0 {
+                    if r.syn & 3 == 0 {
+                        r.syn_seen();
+                    }
+                    r.syn |= 1 << d;
+                    r.isn[d] = isn;
+                    if self.recs[fi].ja4t == 0 && end >= l4 + 20 {
                         self.recs[fi].ja4t = self.ja4t(buf, l4, end);
                     }
-                } else if self.recs[fi].ja4ts == 0 {
-                    self.recs[fi].ja4ts = self.ja4t(buf, l4, end);
+                } else {
+                    if (r.syn >> d) & 1 == 0 {
+                        r.isn[d] = isn;
+                    }
+                    r.syn |= 4 << d;
+                    if self.recs[fi].ja4ts == 0 && end >= l4 + 20 {
+                        self.recs[fi].ja4ts = self.ja4t(buf, l4, end);
+                    }
                 }
             }
             let pay = l4 + (((buf[l4 + 12] >> 4) as usize) << 2);
@@ -1618,37 +2403,33 @@ impl Scanner {
                 }
                 0
             };
-            if n > 0 {
-                if self.recs[fi].w[d] != 2 {
-                    let seq = u32::from_be_bytes([buf[l4 + 4], buf[l4 + 5], buf[l4 + 6], buf[l4 + 7]]);
-                    let sp = ((h.sport[0] as usize) << 8) | h.sport[1] as usize;
-                    let dp = ((h.dport[0] as usize) << 8) | h.dport[1] as usize;
-                    self.payload(fi, d, buf, pay, h.pend, seq, sp, dp);
-                }
-                if self.recs[fi].log != 0 {
-                    self.login(fi, buf, pay, h.pend);
-                }
+            let wire = if snap && h.beyond != 0 && h.pend == end && pay >= l4 + 20 {
+                (end + h.beyond).saturating_sub(pay)
             } else {
+                n
+            };
+            let seq = if flags & 0x02 != 0 { be32(buf, l4 + 4).wrapping_add(1) } else { be32(buf, l4 + 4) };
+            if wire > 0 {
                 let r = &mut self.recs[fi];
-                if flags == 0x10 && r.app != 3 && r.w[0] == 0 && r.w[1] == 0 {
-                    r.ack[d] += 1;
+                if h.frag {
+                    r.track &= !((NEXT_KNOWN | GAP_OPEN | DATA_SEEN) << d);
+                } else {
+                    r.sequence(d, seq, wire as u32);
                 }
             }
-            if self.recs[fi].app == 3 {
-                if let Some(s) = self.ssh.get_mut(&fid) {
+            if n > 0 {
+                let sp = ((h.sport[0] as usize) << 8) | h.sport[1] as usize;
+                let dp = ((h.dport[0] as usize) << 8) | h.dport[1] as usize;
+                self.segment(fi, d, &buf[pay..h.pend], seq, sp, dp);
+            } else if flags == 0x10 {
+                let r = &mut self.recs[fi];
+                if r.app != 3 {
+                    if r.w[0] == 0 && r.w[1] == 0 {
+                        r.ack[d] += 1;
+                    }
+                } else if let Some(s) = self.ssh.get_mut(&fid) {
                     if !s.frozen {
-                        if n > 0 {
-                            match s.hist[d].iter_mut().find(|e| e.0 == n as u32) {
-                                Some(e) => e.1 += 1,
-                                None => s.hist[d].push((n as u32, 1)),
-                            }
-                            s.n[d] += 1;
-                            if s.n[0] + s.n[1] >= SSH_WINDOW {
-                                s.frozen = true;
-                            }
-                        } else if flags == 0x10 {
-                            s.ack[d] += 1;
-                        }
+                        s.ack[d] += 1;
                     }
                 }
             }
@@ -1664,14 +2445,22 @@ impl Scanner {
                 self.dns(fi, buf, u, h.pend, 2);
             } else if (sp == 67 || sp == 68) && (dp == 67 || dp == 68) {
                 self.dhcp(fi, buf, u, h.pend);
+            } else if self.recs[fi].app == detect::DNS as u8 {
+                self.dns(fi, buf, u, h.pend, 0);
             } else if self.recs[fi].w[d] == 0 {
                 self.recs[fi].w[d] = 2;
                 if sp == 137 || dp == 137 {
                     self.nbns(fi, buf, u, h.pend);
-                } else if self.recs[fi].app == 0 && h.pend > u {
-                    self.recs[fi].app = detect::udp(&buf[u..h.pend.min(u + detect::HEAD)], h.pend - u, sp, dp) as u8;
-                    if self.recs[fi].app == detect::QUIC as u8 {
-                        self.recs[fi].qn = QUIC_PACKETS;
+                }
+                if self.recs[fi].app == 0 && h.pend > u {
+                    let a = detect::udp(&buf[u..h.pend.min(u + detect::HEAD)], h.pend - u, sp, dp);
+                    if a == detect::DNS {
+                        self.dns(fi, buf, u, h.pend, 0);
+                    } else {
+                        self.recs[fi].app = a as u8;
+                        if a == detect::QUIC {
+                            self.recs[fi].qn = QUIC_PACKETS;
+                        }
                     }
                 }
             }
@@ -1791,120 +2580,190 @@ impl Scanner {
         id
     }
 
-    // -- content ---------------------------------------------------------------------------------
+    /// The first SYN of a direction: what was read from bytes that are not its first is read again.
+    fn late_start(&mut self, fi: usize, d: usize, isn: u32) {
+        let r = &mut self.recs[fi];
+        if r.w[d] != 0 && r.isn[d] != isn {
+            r.w[d] = 0;
+            self.streams.remove(&(((fi as u64) << 1) | d as u64));
+        }
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn payload(&mut self, fi: usize, d: usize, buf: &[u8], pay: usize, pend: usize, seq: u32, sp: usize, dp: usize) {
-        let n = pend - pay;
-        let sk = ((fi as u64) << 1) | d as u64;
-        if self.recs[fi].w[d] == 0 {
-            let c = buf[pay];
-            let kind = if c == 0x16 && n >= 6 && buf[pay + 1] == 3 && (buf[pay + 5] == 1 || buf[pay + 5] == 2) {
-                1
-            } else if (65..=90).contains(&c) && http_start(&buf[pay..pend.min(pay + 8)]) {
-                2
-            } else {
-                self.recs[fi].w[d] = 2;
-                if n >= 4 && &buf[pay..pay + 4] == b"SSH-" {
-                    let r = &mut self.recs[fi];
-                    r.app = 3;
-                    let ack = r.ack;
-                    let s = self.ssh.entry(fi as u32).or_insert_with(|| Ssh { ack, ..Default::default() });
-                    let data = &buf[pay..pend];
-                    if data.iter().position(|&c| c == b'\n') == Some(n - 1) {
-                        self.recs[fi].w[d] = 3; // the banner and no more: the key exchange comes next
-                        return;
-                    }
-                    // ... or follows at once, or the banner is not whole
-                    if !kexinit(s, d, data, true) && n <= STREAM_CAP {
-                        if self.streams.len() >= MAX_STREAMS {
-                            self.streams.clear(); // full of what never ended: start over
-                        }
-                        self.streams.insert(sk, Stream { next: seq.wrapping_add(n as u32), data: data.to_vec(), kind: 3 });
-                        self.recs[fi].w[d] = 1;
-                    }
-                    return;
-                }
-                if (sp == 53 || dp == 53) && n >= 14 && (((c as usize) << 8) | buf[pay + 1] as usize) == n - 2 {
-                    self.dns(fi, buf, pay + 2, pend, 0); // DNS over TCP
-                    if self.recs[fi].app != 0 {
-                        return; // (if not, it only looked like it)
-                    }
-                }
-                let a = detect::tcp(&buf[pay..pend.min(pay + detect::HEAD)], n, sp, dp);
-                if a != 0 {
-                    let r = &mut self.recs[fi];
-                    if a & detect::LOGIN != 0 {
-                        r.mark |= LOGIN;
-                    }
-                    let a = (a & 0xFF) as u8;
-                    // a mail or FTP greeting can be either until the client speaks
-                    if r.app == 0 || ((a == 5 || a == 6) && (r.app == 5 || r.app == 6)) {
-                        r.app = a;
-                        if (5..=8).contains(&a) {
-                            r.log = LOGIN_WINDOW;
-                        }
-                    }
-                }
-                return;
-            };
-            if self.streams.len() >= MAX_STREAMS {
-                self.streams.clear();
-            }
-            // most of the time the first segment says it all: look at it where it lies
-            let data = &buf[pay..pend];
-            let done = if kind == 1 { self.tls(fi, data) } else { self.http(fi, data) };
-            if done || n > STREAM_CAP {
-                self.recs[fi].w[d] = 2;
-            } else {
-                self.streams.insert(sk, Stream { next: seq.wrapping_add(n as u32), data: data.to_vec(), kind });
-                self.recs[fi].w[d] = 1;
-            }
+    /// A TCP payload: one that lies behind the bytes its direction is read from next waits for them.
+    fn segment(&mut self, fi: usize, d: usize, data: &[u8], seq: u32, sp: usize, dp: usize) {
+        let r = &mut self.recs[fi];
+        let w = r.w[d];
+        if w != 0 && w != 3 {
+            self.take(fi, d, data, seq, sp, dp);
             return;
-        } else if self.recs[fi].w[d] == 3 {
-            // an SSH banner went before
-            let data = &buf[pay..pend];
-            if data.starts_with(b"SSH-") {
-                return; // ... and comes again
-            }
-            self.recs[fi].w[d] = 2;
-            if !kexinit(self.ssh.get_mut(&(fi as u32)).expect("ssh"), d, data, false) && n <= STREAM_CAP {
-                if self.streams.len() >= MAX_STREAMS {
-                    self.streams.clear();
-                }
-                self.streams.insert(sk, Stream { next: seq.wrapping_add(n as u32), data: data.to_vec(), kind: 4 });
-                self.recs[fi].w[d] = 1;
-            }
-            return;
+        }
+        let awaited = if w == 3 {
+            self.ssh.get(&(fi as u32)).expect("ssh").after_banner[d]
+        } else if r.syn & (5 << d) != 0 {
+            r.isn[d].wrapping_add(1)
         } else {
-            match self.streams.get_mut(&sk) {
-                None => {
-                    self.recs[fi].w[d] = 2;
-                    return;
+            r.isn[d] = seq.wrapping_sub(1);
+            seq
+        };
+        let sk = ((fi as u64) << 1) | d as u64;
+        let ahead = seq.wrapping_sub(awaited);
+        if ahead != 0 && ahead < SEQ_HALF {
+            self.hold(sk, Ahead { seq, data: data.to_vec(), sp, dp });
+            return;
+        }
+        self.take(fi, d, data, seq, sp, dp);
+        self.release(sk, true);
+    }
+
+    /// A TCP payload whose turn it is.
+    fn take(&mut self, fi: usize, d: usize, data: &[u8], seq: u32, sp: usize, dp: usize) {
+        if self.recs[fi].w[d] != 2 {
+            self.payload(fi, d, data, seq, sp, dp);
+        } else if self.recs[fi].app == 2 && self.recs[fi].mark & LOGIN == 0 {
+            self.later_request(fi, d, &data[..data.len().min(LOGIN_HEAD)]);
+        }
+        if self.recs[fi].log != 0 && self.recs[fi].app != 2 {
+            self.login(fi, data, 0, data.len());
+        }
+        if self.recs[fi].later != 0 {
+            self.later_hello(fi, d, data, seq);
+        }
+        if self.recs[fi].app != 3 {
+            return;
+        }
+        if let Some(s) = self.ssh.get_mut(&(fi as u32)) {
+            if !s.frozen {
+                let n = data.len() as u32;
+                match s.hist[d].iter_mut().find(|e| e.0 == n) {
+                    Some(e) => e.1 += 1,
+                    None => s.hist[d].push((n, 1)),
                 }
-                Some(st) => {
-                    let diff = seq.wrapping_sub(st.next);
-                    if diff == 0 {
-                        st.data.extend_from_slice(&buf[pay..pend]);
-                        st.next = seq.wrapping_add(n as u32);
-                    } else if diff >= 0x8000_0000 {
-                        return; // retransmission
-                    } else {
-                        self.streams.remove(&sk); // hole: give up
-                        self.recs[fi].w[d] = 2;
-                        return;
-                    }
+                s.n[d] += 1;
+                if s.n[0] + s.n[1] >= SSH_WINDOW {
+                    s.frozen = true;
                 }
             }
         }
-        let st = self.streams.remove(&sk).expect("stream");
-        let done = if st.kind >= 3 {
-            kexinit(self.ssh.get_mut(&(fi as u32)).expect("ssh"), d, &st.data, st.kind == 3)
-        } else if st.kind == 1 {
-            self.tls(fi, &st.data)
-        } else {
-            self.http(fi, &st.data)
+    }
+
+    fn hold(&mut self, sk: u64, segment: Ahead) {
+        if self.ahead.len() >= MAX_AHEAD && !self.ahead.contains_key(&sk) {
+            self.release_all();
+        }
+        let held = self.ahead.entry(sk).or_default();
+        held.push(segment);
+        if held.len() > AHEAD_SEGMENTS || held.iter().map(|waiting| waiting.data.len()).sum::<usize>() > AHEAD_BYTES {
+            self.release(sk, false);
+        }
+    }
+
+    /// The segments that waited go on in the order of the stream: to wait again, or to be read as they are.
+    fn release(&mut self, sk: u64, may_wait: bool) {
+        let Some(mut held) = self.ahead.remove(&sk) else { return };
+        let (fi, d) = ((sk >> 1) as usize, (sk & 1) as usize);
+        let start = self.recs[fi].isn[d].wrapping_add(1);
+        held.sort_by_key(|waiting| waiting.seq.wrapping_sub(start));
+        for waiting in held {
+            if may_wait {
+                self.segment(fi, d, &waiting.data, waiting.seq, waiting.sp, waiting.dp);
+            } else {
+                self.take(fi, d, &waiting.data, waiting.seq, waiting.sp, waiting.dp);
+            }
+        }
+    }
+
+    fn release_all(&mut self) {
+        let mut waiting: Vec<u64> = self.ahead.keys().copied().collect();
+        waiting.sort_unstable();
+        for sk in waiting {
+            self.release(sk, false);
+        }
+    }
+
+    fn payload(&mut self, fi: usize, d: usize, data: &[u8], seq: u32, sp: usize, dp: usize) {
+        let n = data.len();
+        let sk = ((fi as u64) << 1) | d as u64;
+        let next = seq.wrapping_add(n as u32);
+        let w = self.recs[fi].w[d];
+        if w == DNS_NEXT {
+            self.dns_tcp(fi, d, data, next);
+            return;
+        }
+        if w == 0 || w >= LOOKING {
+            let kind = if w == 0 { opening(data) } else { http_opening(data) };
+            if w >= LOOKING && kind != HTTP_HEAD {
+                self.recs[fi].w[d] = if w + 1 < LOOKING + MIDSTREAM_LOOKS { w + 1 } else { 2 };
+                return;
+            }
+            if kind == NEITHER {
+                self.plain(fi, d, data, next, sp, dp);
+                return;
+            }
+            self.room();
+            let done = kind != UNDECIDED && self.read(fi, d, kind, data);
+            if done || n > STREAM_CAP {
+                self.recs[fi].w[d] = 2;
+            } else {
+                self.streams.insert(sk, Stream { next, data: data.to_vec(), kind, held: Vec::new() });
+                self.recs[fi].w[d] = 1;
+            }
+            return;
+        }
+        if w == 3 {
+            if data.starts_with(b"SSH-") {
+                return;
+            }
+            self.recs[fi].w[d] = 2;
+            if !kexinit(self.ssh.get_mut(&(fi as u32)).expect("ssh"), d, data, false) && n <= STREAM_CAP {
+                self.room();
+                self.streams.insert(sk, Stream { next, data: data.to_vec(), kind: 4, held: Vec::new() });
+                self.recs[fi].w[d] = 1;
+            }
+            return;
+        }
+        let Some(mut st) = self.streams.remove(&sk) else {
+            self.recs[fi].w[d] = 2;
+            return;
         };
+        let diff = seq.wrapping_sub(st.next);
+        if diff >= 0x8000_0000 {
+            self.streams.insert(sk, st);
+            return;
+        }
+        if diff != 0 {
+            if st.held.len() >= HELD_SEGMENTS || diff as usize + n + st.data.len() > STREAM_CAP {
+                self.recs[fi].w[d] = 2;
+            } else {
+                st.held.push((seq, data.to_vec()));
+                self.streams.insert(sk, st);
+            }
+            return;
+        }
+        st.data.extend_from_slice(data);
+        st.next = next;
+        st.join_held();
+        if st.kind == DNS_CUT {
+            match self.dns_messages(fi, &st.data) {
+                Some(q) if st.data.len() - q <= STREAM_CAP => {
+                    if q == st.data.len() && st.held.is_empty() {
+                        self.recs[fi].w[d] = DNS_NEXT;
+                    } else {
+                        st.data.drain(..q);
+                        self.streams.insert(sk, st);
+                    }
+                }
+                _ => self.recs[fi].w[d] = 2,
+            }
+            return;
+        }
+        if st.kind == UNDECIDED {
+            st.kind = opening(&st.data);
+            if st.kind == NEITHER {
+                self.plain(fi, d, &st.data, st.next, sp, dp);
+                return;
+            }
+        }
+        let done = st.kind != UNDECIDED && self.read(fi, d, st.kind, &st.data);
         if done || st.data.len() > STREAM_CAP {
             self.recs[fi].w[d] = 2;
         } else {
@@ -1912,39 +2771,158 @@ impl Scanner {
         }
     }
 
-    /// Feed the bytes seen so far; true when nothing more is wanted.
-    fn tls(&mut self, fi: usize, data: &[u8]) -> bool {
+    fn room(&mut self) {
+        if self.streams.len() >= MAX_STREAMS {
+            self.streams.clear();
+        }
+    }
+
+    /// What one direction has sent so far, to the reader of its kind; true when nothing more is wanted.
+    fn read(&mut self, fi: usize, d: usize, kind: u8, data: &[u8]) -> bool {
+        if kind == TLS_LATER {
+            return self.tls(fi, data, self.recs[fi].app);
+        }
+        if kind >= 3 {
+            return kexinit(self.ssh.get_mut(&(fi as u32)).expect("ssh"), d, data, kind == 3);
+        }
+        if kind == HTTP_HEAD {
+            return self.http(fi, d, data);
+        }
+        if self.recs[fi].app == 0 {
+            self.recs[fi].app = 1;
+        }
+        self.tls(fi, data, 1)
+    }
+
+    /// The first bytes of a direction that open neither a TLS hello nor an HTTP request.
+    fn plain(&mut self, fi: usize, d: usize, data: &[u8], next: u32, sp: usize, dp: usize) {
+        self.recs[fi].w[d] = 2;
+        self.named(fi, d, data, next, sp, dp);
+        let r = &mut self.recs[fi];
+        if r.w[d] == 2 && r.syn & 3 == 0 && (r.app == 0 || r.app == 2) {
+            r.w[d] = LOOKING;
+        }
+    }
+
+    fn named(&mut self, fi: usize, d: usize, data: &[u8], next: u32, sp: usize, dp: usize) {
+        let n = data.len();
+        if data.starts_with(b"SSH-") {
+            let r = &mut self.recs[fi];
+            r.app = 3;
+            let ack = r.ack;
+            let s = self.ssh.entry(fi as u32).or_insert_with(|| Ssh { ack, ..Default::default() });
+            if data.iter().position(|&c| c == b'\n') == Some(n - 1) {
+                s.after_banner[d] = next;
+                self.recs[fi].w[d] = 3;
+                return;
+            }
+            if !kexinit(s, d, data, true) && n <= STREAM_CAP {
+                self.room();
+                let sk = ((fi as u64) << 1) | d as u64;
+                self.streams.insert(sk, Stream { next, data: data.to_vec(), kind: 3, held: Vec::new() });
+                self.recs[fi].w[d] = 1;
+            }
+            return;
+        }
+        if (sp == 53 || dp == 53 || self.recs[fi].app == detect::DNS as u8)
+            && n >= 14
+            && (12..=n - 2).contains(&be16(data, 0))
+        {
+            self.dns_tcp(fi, d, data, next);
+            if self.recs[fi].app != 0 {
+                return;
+            }
+        }
+        let a = detect::tcp(&data[..n.min(detect::HEAD)], n, sp, dp);
+        if a == detect::DNS {
+            if self.recs[fi].app == 0 || self.recs[fi].app == detect::DNS as u8 {
+                self.dns_tcp(fi, d, data, next);
+            }
+        } else if a != 0 {
+            let r = &mut self.recs[fi];
+            if a & detect::LOGIN != 0 {
+                r.mark |= LOGIN;
+            }
+            let a = (a & 0xFF) as u8;
+            if r.app == 0 || ((a == 5 || a == 6) && (r.app == 5 || r.app == 6)) {
+                if r.app == 0 && detect::hands_over(a as u32) {
+                    r.later = LATER_PACKETS;
+                }
+                r.app = a;
+                if (5..=8).contains(&a) {
+                    r.log = LOGIN_WINDOW;
+                } else if a as u32 == detect::TELNET {
+                    r.log = TELNET_WINDOW;
+                }
+            }
+        }
+    }
+
+    /// A payload packet after an opening that may hand over to TLS: a hello that starts it is read.
+    fn later_hello(&mut self, fi: usize, d: usize, data: &[u8], seq: u32) {
+        let r = &mut self.recs[fi];
+        r.later -= 1;
+        if r.w[d] != 2 {
+            return;
+        }
+        let kind = hello_at(data);
+        if kind == 0 || (if kind == 2 { r.ja3s } else { r.ja3 }) != 0 {
+            return;
+        }
+        let app = r.app;
+        if !self.tls(fi, data, app) && data.len() <= STREAM_CAP {
+            let next = seq.wrapping_add(data.len() as u32);
+            self.room();
+            let sk = ((fi as u64) << 1) | d as u64;
+            self.streams.insert(sk, Stream { next, data: data.to_vec(), kind: TLS_LATER, held: Vec::new() });
+            self.recs[fi].w[d] = 1;
+        }
+    }
+
+    /// Feed the bytes seen so far; true when nothing more is wanted.  `app` names a stream with a hello.
+    fn tls(&mut self, fi: usize, data: &[u8], app: u8) -> bool {
         let mut hs = std::mem::take(&mut self.hs);
-        let done = self.tls_walk(fi, data, &mut hs);
+        let done = self.tls_walk(fi, data, &mut hs, app);
         self.hs = hs;
         done
     }
 
-    fn tls_walk(&mut self, fi: usize, data: &[u8], hs: &mut Vec<u8>) -> bool {
+    fn tls_walk(&mut self, fi: usize, data: &[u8], hs: &mut Vec<u8>, app: u8) -> bool {
         hs.clear();
         let n = data.len();
         let mut p = 0;
         let mut more = true;
+        let mut skipped = 0;
         while n - p >= 5 {
-            if data[p] != 22 || data[p + 1] != 3 {
-                more = false;
-                break;
-            }
+            let kind = data[p];
             let rl = be16(data, p + 3);
-            if rl > 16640 {
+            if data[p + 1] != 3 || rl > 16640 {
                 more = false;
                 break;
             }
-            if n - p - 5 < rl {
+            if kind != 22 {
+                if !hs.is_empty() || skipped == PRELUDE_RECORDS || !prelude(kind, rl) {
+                    more = false;
+                    break;
+                }
+                if n - p - 5 < rl {
+                    break;
+                }
+                skipped += 1;
+            } else if n - p - 5 < rl {
                 hs.extend_from_slice(&data[p + 5..n]);
                 break;
+            } else {
+                hs.extend_from_slice(&data[p + 5..p + 5 + rl]);
             }
-            hs.extend_from_slice(&data[p + 5..p + 5 + rl]);
             p += 5 + rl;
         }
         let hs: &[u8] = hs;
         let mut q = 0;
         let m = hs.len();
+        if m != 0 && hs[0] != 1 && hs[0] != 2 {
+            return true;
+        }
         while q + 4 <= m {
             let t = hs[q];
             let ln = ((hs[q + 1] as usize) << 16) | ((hs[q + 2] as usize) << 8) | hs[q + 3] as usize;
@@ -1963,7 +2941,7 @@ impl Scanner {
                     if name != 0 {
                         r.name = name;
                     }
-                    r.app = 1;
+                    r.app = app;
                 }
                 return true;
             }
@@ -1974,7 +2952,7 @@ impl Scanner {
                 r.ja3s = ja3s;
                 r.ja4s = ja4s;
                 r.tlsv = h.version;
-                r.app = 1;
+                r.app = app;
                 if h.version == 0x0304 {
                     return true;
                 }
@@ -2010,11 +2988,14 @@ impl Scanner {
         !more
     }
 
-    fn http(&mut self, fi: usize, data: &[u8]) -> bool {
-        let Some(i) = find(data, b"\r\n\r\n") else { return data.len() > HTTP_CAP };
-        let e = find(data, b"\r\n").unwrap_or(i);
-        let rtsp = e >= 9 && &data[e - 9..e] == b" RTSP/1.0";
-        if rtsp || (e >= 8 && &data[e - 8..e] == b" SIP/2.0") {
+    fn http(&mut self, fi: usize, d: usize, data: &[u8]) -> bool {
+        let Some(i) = head_end(data) else { return data.len() > HTTP_CAP };
+        let mut e = find(data, b"\n").unwrap_or(i);
+        if e > 0 && data[e - 1] == b'\r' {
+            e -= 1;
+        }
+        let rtsp = data[..e].ends_with(b" RTSP/1.0");
+        if rtsp || data[..e].ends_with(b" SIP/2.0") {
             if self.recs[fi].app == 0 {
                 self.recs[fi].app = if rtsp { detect::RTSP } else { detect::SIP } as u8;
             }
@@ -2029,11 +3010,35 @@ impl Scanner {
             if self.recs[fi].app == 0 {
                 self.recs[fi].app = 2;
             }
-            if line_starts(&data[..i], b"authorization: basic ") || line_starts(&data[..i], b"proxy-authorization: basic ") {
-                self.recs[fi].mark |= LOGIN;
+            if self.recs[fi].app == 2 && data.starts_with(b"CONNECT ") {
+                self.recs[fi].later = LATER_PACKETS;
             }
+            self.request_login(fi, d, data, Some(i));
         }
         true
+    }
+
+    fn request_login(&mut self, fi: usize, d: usize, data: &[u8], head: Option<usize>) {
+        let r = &mut self.recs[fi];
+        match request_login(data, head) {
+            HAS_LOGIN => r.mark |= LOGIN,
+            FORM_AWAITED if r.app == 2 => r.log = 1 + d as u8,
+            _ => {}
+        }
+    }
+
+    fn later_request(&mut self, fi: usize, d: usize, data: &[u8]) {
+        let r = &mut self.recs[fi];
+        if r.log != 0 {
+            if r.log == 1 + d as u8 {
+                r.log = 0;
+                if password_field(data) {
+                    r.mark |= LOGIN;
+                }
+            }
+        } else if data[0].is_ascii_uppercase() && http_opening(data) == HTTP_HEAD {
+            self.request_login(fi, d, data, head_end(data));
+        }
     }
 
     /// A password sent in the clear by a mail or FTP client.
@@ -2041,14 +3046,16 @@ impl Scanner {
         let r = &mut self.recs[fi];
         r.log -= 1;
         let head = buf[pay..pend.min(pay + 64)].to_ascii_uppercase();
-        let hit = if r.app == 6 || r.app == 7 {
+        let hit = if r.app as u32 == detect::TELNET {
+            has(&buf[pay.max(pend.saturating_sub(64))..pend].to_ascii_uppercase(), b"PASSWORD:")
+        } else if r.app == 6 || r.app == 7 {
             head.starts_with(b"PASS ")
         } else if r.app == 5 {
             head.starts_with(b"AUTH PLAIN") || head.starts_with(b"AUTH LOGIN")
         } else if r.app == 8 {
             has(&head, b" LOGIN ") || has(&head, b" AUTHENTICATE PLAIN") || has(&head, b" AUTHENTICATE LOGIN")
         } else {
-            r.log = 0; // it became something else, TLS for one
+            r.log = 0;
             return;
         };
         if hit {
@@ -2057,15 +3064,51 @@ impl Scanner {
         }
     }
 
-    /// mode 0: DNS, 1: mDNS, 2: LLMNR.
-    fn dns(&mut self, fi: usize, buf: &[u8], p: usize, end: usize, mode: u8) {
+    /// The whole DNS messages of a TCP stream -> where a cut one begins, None if one is not DNS.
+    fn dns_messages(&mut self, fi: usize, buf: &[u8]) -> Option<usize> {
+        let end = buf.len();
+        let mut p = 0;
+        while end - p >= 2 {
+            let stop = p + 2 + be16(buf, p);
+            if stop > end {
+                break;
+            }
+            if !self.dns(fi, buf, p + 2, stop, 0) {
+                return None;
+            }
+            p = stop;
+        }
+        Some(p)
+    }
+
+    /// DNS over TCP at the start of a message: read the whole ones, keep a cut one until the rest comes.
+    fn dns_tcp(&mut self, fi: usize, d: usize, data: &[u8], next: u32) {
+        let w = match self.dns_messages(fi, data) {
+            Some(q) if data.len() - q <= STREAM_CAP => {
+                if q == data.len() {
+                    DNS_NEXT
+                } else {
+                    self.room();
+                    let sk = ((fi as u64) << 1) | d as u64;
+                    self.streams.insert(sk, Stream { next, data: data[q..].to_vec(), kind: DNS_CUT, held: Vec::new() });
+                    1
+                }
+            }
+            _ => 2,
+        };
+        self.recs[fi].w[d] = w;
+    }
+
+    /// mode 0: DNS, 1: mDNS, 2: LLMNR -> whether it was read as one.
+    fn dns(&mut self, fi: usize, buf: &[u8], p: usize, end: usize, mode: u8) -> bool {
         let mut qname = std::mem::take(&mut self.qname);
         let mut owner = std::mem::take(&mut self.owner);
         let mut text = std::mem::take(&mut self.text);
-        self.dns_walk(fi, buf, p, end, mode, &mut qname, &mut owner, &mut text);
+        let read = self.dns_walk(fi, buf, p, end, mode, &mut qname, &mut owner, &mut text);
         self.qname = qname;
         self.owner = owner;
         self.text = text;
+        read
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2076,19 +3119,20 @@ impl Scanner {
         p: usize,
         end: usize,
         mode: u8,
-        qname: &mut Vec<u8>, // the first question, lower case; empty for none
+        qname: &mut Vec<u8>,
         owner: &mut Vec<u8>,
         text: &mut String,
-    ) {
+    ) -> bool {
         let mdns = mode == 1;
         if end < p + 12 {
-            return;
+            return false;
         }
         let flags = be16(buf, p + 2);
         let qd = be16(buf, p + 4);
         let mut an = be16(buf, p + 6);
-        if flags & 0x7800 != 0 || qd > 16 {
-            return;
+        let op = flags & 0x7800;
+        if (op != 0 && (mode != 0 || (op != 0x2000 && op != 0x2800))) || qd > if mdns { 64 } else { 16 } {
+            return false;
         }
         if mdns {
             an += be16(buf, p + 8) + be16(buf, p + 10);
@@ -2096,10 +3140,10 @@ impl Scanner {
         let mut pos = p + 12;
         qname.clear();
         for i in 0..qd {
-            let Some(next) = dns_name(buf, pos, p, end, owner) else { return };
+            let Some(next) = dns_name(buf, pos, p, end, owner) else { return false };
             pos = next;
             if pos + 4 > end {
-                return;
+                return false;
             }
             pos += 4;
             if i == 0 && !owner.is_empty() {
@@ -2115,8 +3159,14 @@ impl Scanner {
         };
         text.clear();
         text.extend(qname.iter().map(|&c| if (0x21..=0x7E).contains(&c) { c as char } else { '?' }));
-        if !text.is_empty() && self.recs[fi].name == 0 {
-            self.recs[fi].name = self.sid(text);
+        if !text.is_empty() {
+            if self.recs[fi].name == 0 {
+                self.recs[fi].name = self.sid(text);
+            }
+            self.ask(fi, text);
+        }
+        if op != 0 {
+            return true;
         }
         if flags & 0x8000 == 0 {
             if !text.is_empty() && mode == 0 {
@@ -2126,7 +3176,7 @@ impl Scanner {
                     self.queries.insert(text.clone(), 1);
                 }
             }
-            return;
+            return true;
         }
         if flags & 0x000F == 3 && !text.is_empty() && mode == 0 {
             if let Some(v) = self.nx.get_mut(text.as_str()) {
@@ -2134,22 +3184,22 @@ impl Scanner {
             } else if self.nx.len() < MAX_DNS_NAMES {
                 self.nx.insert(text.clone(), 1);
             }
-            return;
+            return true;
         }
         if an > 64 {
             an = 64;
         }
         for _ in 0..an {
-            let Some(next) = dns_name(buf, pos, p, end, owner) else { return };
+            let Some(next) = dns_name(buf, pos, p, end, owner) else { return true };
             pos = next;
             if pos + 10 > end {
-                return;
+                return true;
             }
             let rtype = be16(buf, pos);
             let rdlen = be16(buf, pos + 8);
             pos += 10;
             if pos + rdlen > end {
-                return;
+                return true;
             }
             if (rtype == 1 && rdlen == 4) || (rtype == 28 && rdlen == 16) {
                 let label: &[u8] = if mdns || qname.is_empty() { owner } else { qname };
@@ -2163,12 +3213,54 @@ impl Scanner {
             }
             pos += rdlen;
         }
+        true
+    }
+
+    /// Note once that the stream asked for the name: ASKS_A_STREAM a stream are kept, MAX_ASKS in all told apart.
+    fn ask(&mut self, fi: usize, name: &str) {
+        let known = self.ask_ids.get(name).copied();
+        let r = &mut self.recs[fi];
+        if let Some(id) = known {
+            if r.asked == id || self.asked.contains(&(fi as u32, id)) {
+                return;
+            }
+        }
+        if self.asks.len() as u64 + self.asks_cut >= MAX_ASKS || self.ask_bytes + name.len() > MAX_ASK_BYTES {
+            self.asks_cut += 1;
+            return;
+        }
+        self.ask_bytes += name.len();
+        let id = known.unwrap_or_else(|| {
+            self.ask_names.push(name.to_string());
+            let id = self.ask_names.len() as u32;
+            self.ask_ids.insert(name.to_string(), id);
+            id
+        });
+        if r.asks == 0 {
+            r.asked = id;
+        } else {
+            self.asked.insert((fi as u32, id));
+        }
+        if r.asks < ASKS_A_STREAM {
+            r.asks += 1;
+            self.asks.push((fi as u32, id));
+        } else {
+            self.asks_cut += 1;
+        }
     }
 
     /// NetBIOS name service: the name asked for becomes the flow's name.
     fn nbns(&mut self, fi: usize, buf: &[u8], p: usize, end: usize) {
+        if end < p + 12 + 38 || buf[p + 12] != 32 {
+            return;
+        }
+        let op = (buf[p + 2] >> 3) & 15;
+        let qd = be16(buf, p + 4);
+        if (1..=4).contains(&op) || op > 9 || qd > 1 || (qd == 0 && be16(buf, p + 6) == 0) {
+            return;
+        }
         self.recs[fi].app = detect::NBNS as u8;
-        if self.recs[fi].name != 0 || end < p + 12 + 34 || buf[p + 12] != 32 || be16(buf, p + 4) == 0 {
+        if self.recs[fi].name != 0 || qd == 0 {
             return;
         }
         let mut raw = [0u8; 15];
@@ -2196,7 +3288,7 @@ impl Scanner {
             return;
         }
         self.recs[fi].app = detect::DHCP as u8;
-        let mut ip = [buf[p + 12], buf[p + 13], buf[p + 14], buf[p + 15]]; // the address the client already has
+        let mut ip = [buf[p + 12], buf[p + 13], buf[p + 14], buf[p + 15]];
         let mut name: &[u8] = &[];
         let mut q = p + 240;
         while q + 2 <= end {
@@ -2216,7 +3308,7 @@ impl Scanner {
             if code == 12 {
                 name = &buf[q..q + ln];
             } else if code == 50 && ln == 4 {
-                ip.copy_from_slice(&buf[q..q + 4]); // or the one it asks for
+                ip.copy_from_slice(&buf[q..q + 4]);
             }
             q += ln;
         }
@@ -2231,8 +3323,6 @@ impl Scanner {
         }
     }
 
-    // -- files -------------------------------------------------------------------------------------
-
     fn tick(&self, done: u64) {
         let out = io::stdout();
         let mut lock = out.lock();
@@ -2244,14 +3334,12 @@ impl Scanner {
     /// (they decide where a damaged record is noticed); the bytes come through `win`.
     fn read_pcap(&mut self, win: &mut Window, head: &[u8]) -> io::Result<()> {
         let magic = &head[..4];
-        let le = magic == [0xd4, 0xc3, 0xb2, 0xa1] || magic == [0x4d, 0x3c, 0xb2, 0xa1] || magic == [0x34, 0xcd, 0xb2, 0xa1];
+        let le =
+            magic == [0xd4, 0xc3, 0xb2, 0xa1] || magic == [0x4d, 0x3c, 0xb2, 0xa1] || magic == [0x34, 0xcd, 0xb2, 0xa1];
         let nanos = magic == [0x4d, 0x3c, 0xb2, 0xa1] || magic == [0xa1, 0xb2, 0x3c, 0x4d];
         let hdr: u64 = if magic == [0x34, 0xcd, 0xb2, 0xa1] || magic == [0xa1, 0xb2, 0xcd, 0x34] { 24 } else { 16 };
         let snaplen = rd32(head, 16, le);
-        let mut lt = rd32(head, 20, le) & 0x0FFF_FFFF;
-        if lt > 0xFFFF {
-            lt &= 0xFFFF;
-        }
+        let lt = linktype(rd32(head, 20, le));
         self.format = "pcap";
         self.snaplen = snaplen;
         self.pcap = Some((le, nanos, hdr as usize));
@@ -2262,29 +3350,69 @@ impl Scanner {
         let mut base: u64 = 24;
         let mut n: u64 = (CHUNK as u64).min(size - 24);
         let mut pos: u64 = 0;
+        let frac_max: u32 = if nanos { 1_000_000_000 } else { 1_000_000 };
+        let file_magic = rd32(head, 0, le);
+        let version: u32 = if le { 0x0004_0002 } else { 0x0002_0004 };
+        let mut before: Option<i64> = None;
         loop {
             let mut bad = false;
+            let mut other = false;
             while pos + hdr <= n {
                 let h = win.get(base + pos, base + pos + 16)?;
                 let sec = rd32(h, 0, le);
                 let frac = rd32(h, 4, le);
                 let incl = rd32(h, 8, le) as u64;
                 let wlen = rd32(h, 12, le) as u64;
+                if sec == file_magic && frac == version {
+                    if n - pos < 24 {
+                        break;
+                    }
+                    let header = win.get(base + pos, base + pos + 24)?;
+                    if linktype(rd32(header, 20, le)) != lt {
+                        other = true;
+                        break;
+                    }
+                    self.appended += 1;
+                    pos += 24;
+                    continue;
+                }
                 let end = pos + hdr + incl;
+                let far = |b: i64| sec as i64 - b < -NEAR_BEFORE || sec as i64 - b > NEAR_AFTER;
+                let odd = incl > wlen || incl > max_incl || frac >= frac_max || before.map_or(false, far);
                 if end > n {
-                    bad = incl > max_incl;
+                    bad = incl > max_incl || (odd && base + end > size);
                     break;
                 }
                 if wlen > MAX_WIRE || (incl == 0 && sec == 0 && wlen == 0) {
-                    bad = true; // misread header, or zero fill
+                    bad = true;
                     break;
                 }
+                if odd {
+                    if end + hdr <= n {
+                        let next = &win.get(base + pos, base + end + 16)?[(end - pos) as usize..];
+                        let (sec2, incl2, wlen2) =
+                            (rd32(next, 0, le), rd32(next, 8, le) as u64, rd32(next, 12, le) as u64);
+                        if incl2 > max_incl || wlen2 > MAX_WIRE || (incl2 == 0 && sec2 == 0 && wlen2 == 0) {
+                            bad = true;
+                            break;
+                        }
+                    } else if base + end + hdr <= size {
+                        break;
+                    }
+                }
+                before = Some(sec as i64);
                 let ts = sec as f64 + frac as f64 * scale;
                 let rec = win.get(base + pos, base + end)?;
-                self.packet(rec, hdr as usize, rec.len(), wlen.max(incl), ts, lt, base + pos)?;
+                self.packet(rec, hdr as usize..rec.len(), wlen.max(incl), ts, lt, base + pos)?;
                 pos = end;
             }
+            if other {
+                self.truncated = true;
+                self.warnings.push(format!("a capture of another link type follows packet {}", self.pkt_flow.len()));
+                break;
+            }
             if bad {
+                before = None;
                 let at = base + pos;
                 let Some(found) = self.resync_pcap(at, le, hdr as usize, max_incl as usize, nanos)? else {
                     self.truncated = true;
@@ -2302,7 +3430,6 @@ impl Scanner {
             let more = (CHUNK as u64).min(size - (base + n));
             if more == 0 {
                 if n - pos >= hdr {
-                    // the last packet lost its end: keep what is there
                     let h = win.get(base + pos, base + pos + 16)?;
                     let sec = rd32(h, 0, le);
                     let frac = rd32(h, 4, le);
@@ -2311,7 +3438,7 @@ impl Scanner {
                     if wlen <= MAX_WIRE {
                         let ts = sec as f64 + frac as f64 * scale;
                         let rec = win.get(base + pos, base + n)?;
-                        self.packet(rec, hdr as usize, rec.len(), wlen.max(incl), ts, lt, base + pos)?;
+                        self.packet(rec, hdr as usize..rec.len(), wlen.max(incl), ts, lt, base + pos)?;
                     }
                 }
                 if n - pos > 0 {
@@ -2344,7 +3471,6 @@ impl Scanner {
         let frac_max: u32 = if nanos { 1_000_000_000 } else { 1_000_000 };
         let cap = max_incl.min(RESYNC_RECORD);
         let slack = 3 * hdr + 2 * cap;
-        // -> (offset after the record, its seconds)
         let sane = |win: &[u8], p: usize, reference: Option<i64>| -> Option<(usize, i64)> {
             let sec = rd32(win, p, le) as i64;
             let fr = rd32(win, p + 4, le);
@@ -2371,7 +3497,6 @@ impl Scanner {
             'spot: for p in 0..limit {
                 let Some((mut q, mut reference)) = sane(&win, p, None) else { continue };
                 for _ in 0..2 {
-                    // two more records, or the end of the file
                     if lo + q as u64 == size {
                         break;
                     }
@@ -2392,7 +3517,6 @@ impl Scanner {
 
     /// Offset of the first block after `at` that is followed by another sane one.
     fn resync_pcapng(&mut self, at: u64, le: bool) -> io::Result<Option<u64>> {
-        // -> (end of the block, byte order after it)
         fn sane(win: &[u8], p: usize, m: usize, mut le: bool) -> Option<(usize, bool)> {
             if p + 12 > m {
                 return None;
@@ -2411,7 +3535,12 @@ impl Scanner {
                 return None;
             }
             let blen = rd32(win, p + 4, le) as usize;
-            if blen < low || blen & 3 != 0 || blen > RESYNC_BLOCK || p + blen > m || win[p + blen - 4..p + blen] != win[p + 4..p + 8] {
+            if blen < low
+                || blen & 3 != 0
+                || blen > RESYNC_BLOCK
+                || p + blen > m
+                || win[p + blen - 4..p + blen] != win[p + 4..p + 8]
+            {
                 return None;
             }
             Some((p + blen, le))
@@ -2452,8 +3581,6 @@ impl Scanner {
         let mut problem = false;
         loop {
             while avail - pos >= need {
-                // The first 28 bytes of the block.  Python pads its last buffer with zeros, so
-                // whatever lies past the end of the file reads as zero here too.
                 let mut h = [0u8; 28];
                 let have = 28.min(avail - pos);
                 h[..have as usize].copy_from_slice(win.get(base + pos, base + pos + have)?);
@@ -2485,7 +3612,9 @@ impl Scanner {
                     cur.clear();
                     self.sections.push((base + pos, le));
                     for (code, val) in options(blk, 24, blen as usize - 4, le) {
-                        if code == 2 || code == 3 || code == 4 {
+                        if code == 1 && self.comment.is_none() {
+                            self.comment = Some(comment(rstrip0(val))).filter(|text| !text.is_empty());
+                        } else if code == 2 || code == 3 || code == 4 {
                             let text = fp::printable(rstrip0(val)).replace('?', " ").trim_matches(' ').to_string();
                             match code {
                                 2 => self.hw = Some(text),
@@ -2514,7 +3643,9 @@ impl Scanner {
                 }
                 if btype == 6 {
                     let iface = rd32(&h, 8, le) as usize;
-                    if block >= 32 && iface < cur.len() {
+                    if block >= 32 && iface >= cur.len() {
+                        self.undescribed += 1;
+                    } else if block >= 32 {
                         let t_hi = rd32(&h, 12, le) as u64;
                         let t_lo = rd32(&h, 16, le) as u64;
                         let cap = (rd32(&h, 20, le) as usize).min(block - 32);
@@ -2523,10 +3654,22 @@ impl Scanner {
                         let t = ((t_hi << 32) | t_lo) as f64 * mult + offs;
                         ts = Some(t);
                         let blk = win.get(base + pos, base + pos + blen)?;
-                        self.packet(blk, 28, 28 + cap, wlen.max(cap) as u64, t, lt, base + pos)?;
+                        self.packet(blk, 28..28 + cap, wlen.max(cap) as u64, t, lt, base + pos)?;
+                        let tail = 28 + ((cap + 3) & !3);
+                        if tail + 8 <= block {
+                            let blk = win.get(base + pos, base + pos + blen)?;
+                            self.dropped(0, blk, tail, block - 4, le, &EPB_DROPS);
+                        }
                     }
+                } else if btype == 4 {
+                    let blk = win.get(base + pos, base + pos + blen)?;
+                    for (kind, val) in options(blk, 8, block - 4, le) {
+                        self.resolved(kind, val);
+                    }
+                } else if btype == 5 {
+                    let blk = win.get(base + pos, base + pos + blen)?;
+                    self.dropped(1, blk, 20, block - 4, le, &ISB_DROPS);
                 } else if btype == 1 {
-                    // (a block too short to hold these fields reads whatever follows it, as in Python)
                     let lt = rd16(&h, 8, le) as u32;
                     let snaplen = rd32(&h, 12, le);
                     let mut mult = 1e-6;
@@ -2560,16 +3703,20 @@ impl Scanner {
                         self.snaplen = snaplen;
                     }
                 } else if btype == 3 {
-                    if !cur.is_empty() && block >= 16 {
+                    if block >= 16 && cur.is_empty() {
+                        self.undescribed += 1;
+                    } else if block >= 16 {
                         let wl = rd32(&h, 8, le) as usize;
                         let cap = wl.min(block - 16);
                         let t = *ts.get_or_insert(0.0);
                         let blk = win.get(base + pos, base + pos + blen)?;
-                        self.packet(blk, 12, 12 + cap, wl as u64, t, cur[0].0, base + pos)?;
+                        self.packet(blk, 12..12 + cap, wl as u64, t, cur[0].0, base + pos)?;
                     }
                 } else if btype == 2 && block >= 32 {
                     let ifid = rd16(&h, 8, le) as usize;
-                    if ifid < cur.len() {
+                    if ifid >= cur.len() {
+                        self.undescribed += 1;
+                    } else {
                         let t_hi = rd32(&h, 12, le) as u64;
                         let t_lo = rd32(&h, 16, le) as u64;
                         let cap = (rd32(&h, 20, le) as usize).min(block - 32);
@@ -2578,7 +3725,7 @@ impl Scanner {
                         let t = ((t_hi << 32) | t_lo) as f64 * mult + offs;
                         ts = Some(t);
                         let blk = win.get(base + pos, base + pos + blen)?;
-                        self.packet(blk, 28, 28 + cap, wl.max(cap) as u64, t, lt, base + pos)?;
+                        self.packet(blk, 28..28 + cap, wl.max(cap) as u64, t, lt, base + pos)?;
                     }
                 }
                 pos += blen;
@@ -2604,7 +3751,6 @@ impl Scanner {
             if fin {
                 if avail - pos > 0 {
                     if avail - pos >= 28 {
-                        // the last packet lost its end: keep what is there
                         let h = win.get(base + pos, base + pos + 28)?;
                         let btype = rd32(h, 0, le);
                         let blen = rd32(h, 4, le) as u64;
@@ -2617,7 +3763,7 @@ impl Scanner {
                             let (lt, mult, offs) = cur[iface];
                             let t = ((t_hi << 32) | t_lo) as f64 * mult + offs;
                             let blk = win.get(base + pos, base + avail.min(pos + 28 + cap))?;
-                            self.packet(blk, 28, blk.len(), wlen.max(cap), t, lt, base + pos)?;
+                            self.packet(blk, 28..blk.len(), wlen.max(cap), t, lt, base + pos)?;
                         }
                     }
                     self.truncated = true;
@@ -2638,24 +3784,86 @@ impl Scanner {
         Ok(())
     }
 
-    // -- output ---------------------------------------------------------------------------------------
+    /// Add the dropped-packet counters among a block's options: 0 as packets tell it, 1 as the statistics do.
+    fn dropped(&mut self, told: usize, blk: &[u8], pos: usize, end: usize, le: bool, codes: &[u16]) {
+        for (code, val) in options(blk, pos, end, le) {
+            if codes.contains(&code) && val.len() >= 8 {
+                let raw = [val[0], val[1], val[2], val[3], val[4], val[5], val[6], val[7]];
+                let count = if le { u64::from_le_bytes(raw) } else { u64::from_be_bytes(raw) };
+                self.drops[told] = self.drops[told].saturating_add(count);
+            }
+        }
+    }
+
+    /// Names that a record of a Name Resolution Block gives to an address.
+    fn resolved(&mut self, kind: u16, val: &[u8]) {
+        let size = match kind {
+            1 => 4,
+            2 => 16,
+            _ => return,
+        };
+        if val.len() <= size {
+            return;
+        }
+        let mut ip = [0u8; 17];
+        ip[0] = if size == 4 { 4 } else { 6 };
+        ip[1..1 + size].copy_from_slice(&val[..size]);
+        for raw in val[size..].split(|&c| c == 0) {
+            let name = fp::hostname(raw);
+            if !name.is_empty() {
+                self.add_name(ip, name);
+            }
+        }
+    }
 
     fn write(&mut self, out: &Path) -> io::Result<()> {
         self.tl_flush();
         self.pkt_off.flush()?;
         while let Some((fk, serial)) = self.wait_order.pop_front() {
-            // fragments whose first one never came
             if self.wait.get(&fk).map_or(false, |e| e.0 == serial) {
                 self.give_up(&fk);
             }
         }
+        self.release_all();
         let nf = self.recs.len();
-        // one file per column, filled a block of flows at a time
-        const COLUMNS: [&str; 35] = [
-            "proto.u8", "fla.u8", "flb.u8", "syn.u8", "app.u8", "mark.u8", "ap.u16", "bp.u16", "tlsv.u16", "vlan.u16",
-            "a.u32", "b.u32", "name.u32", "ja3.u32", "ja3s.u32", "ja4.u32", "ja4s.u32", "ja4h.u32", "ja4x.u32",
-            "ja4t.u32", "ja4ts.u32", "ja4ssh.u32", "l2.u32", "tun.u32", "ta.u32", "tb.u32", "hassh.u32", "hasshs.u32",
-            "tid.u32", "pka.u64", "pkb.u64", "bya.u64", "byb.u64", "t0.f64", "t1.f64",
+        const COLUMNS: [&str; 37] = [
+            "proto.u8",
+            "fla.u8",
+            "flb.u8",
+            "syn.u8",
+            "app.u8",
+            "mark.u8",
+            "ending.u8",
+            "ap.u16",
+            "bp.u16",
+            "tlsv.u16",
+            "vlan.u16",
+            "retr.u16",
+            "a.u32",
+            "b.u32",
+            "name.u32",
+            "ja3.u32",
+            "ja3s.u32",
+            "ja4.u32",
+            "ja4s.u32",
+            "ja4h.u32",
+            "ja4x.u32",
+            "ja4t.u32",
+            "ja4ts.u32",
+            "ja4ssh.u32",
+            "l2.u32",
+            "tun.u32",
+            "ta.u32",
+            "tb.u32",
+            "hassh.u32",
+            "hasshs.u32",
+            "tid.u32",
+            "pka.u64",
+            "pkb.u64",
+            "bya.u64",
+            "byb.u64",
+            "t0.f64",
+            "t1.f64",
         ];
         const BLOCK: usize = 1 << 14;
         let mut files = Vec::with_capacity(COLUMNS.len());
@@ -2670,25 +3878,32 @@ impl Scanner {
         let recs = std::mem::take(&mut self.recs);
         let labels = std::mem::take(&mut self.labels);
         let ssh_flows = std::mem::take(&mut self.ssh);
-        let mut ssh_seen: FxMap<(u32, u32, [u64; 4]), u32> = FxMap::default(); // sessions of a scan are all alike
+        let mut ssh_seen: FxMap<(u32, u32, [u64; 4]), u32> = FxMap::default();
+        let mut unread: Vec<(u64, u32)> = Vec::new();
         for (fid, r) in recs.iter().enumerate() {
             let mut l2 = 0;
             let swap = if r.l2 {
-                l2 = self.sid(&labels[r.label as usize]);
+                let label = &labels[r.label as usize];
+                l2 = self.sid(label);
+                if let Some(Ok(lt)) = label.strip_prefix(UNREAD).map(|number| number.parse()) {
+                    unread.push((r.pk[0], lt));
+                }
                 false
-            } else if r.syn == 1 {
+            } else if r.syn & 3 == 1 || r.syn == 8 {
                 false
-            } else if r.syn == 2 {
+            } else if r.syn & 3 == 2 || r.syn == 4 {
                 true
+            } else if to_all(&self.ip_list[r.ip[0] as usize]) != to_all(&self.ip_list[r.ip[1] as usize]) {
+                to_all(&self.ip_list[r.ip[0] as usize])
             } else {
                 let lo_known = ports[r.plo as usize];
                 let hi_known = ports[r.phi as usize];
                 if !port_protocol(r.proto) || (lo_known == hi_known && (!lo_known || r.plo == r.phi)) {
                     r.first == 1
                 } else if lo_known && hi_known {
-                    r.plo < r.phi // the lower port is the server
+                    r.plo < r.phi
                 } else {
-                    lo_known // the known port is the server
+                    lo_known
                 }
             };
             let (x, y) = if swap { (1, 0) } else { (0, 1) };
@@ -2706,7 +3921,6 @@ impl Scanner {
                             id
                         }
                     };
-                    // what the client offered, and what the server did
                     if let Some(k) = &s.kex[x] {
                         hassh = self.sid(&hash::hex(&k.0));
                     }
@@ -2715,28 +3929,29 @@ impl Scanner {
                     }
                 }
             }
-            let small = [r.proto, r.fl[x], r.fl[y], ((r.syn >> x) & 1) | (((r.syn >> y) & 1) << 1), r.app, r.mark];
-            for (col, v) in cols[..6].iter_mut().zip(small) {
+            let syn = ((r.syn >> x) & 1) | (((r.syn >> y) & 1) << 1);
+            let small = [r.proto, r.fl[x], r.fl[y], syn, r.app, r.mark, r.ending(x, y)];
+            for (col, v) in cols[..7].iter_mut().zip(small) {
                 col.push(v);
             }
             let (ap, bp) = if swap { (r.phi, r.plo) } else { (r.plo, r.phi) };
-            for (col, v) in cols[6..10].iter_mut().zip([ap, bp, r.tlsv, r.vlan]) {
+            let retr = r.retr.min(0xFFFF) as u16;
+            for (col, v) in cols[7..12].iter_mut().zip([ap, bp, r.tlsv, r.vlan, retr]) {
                 col.extend_from_slice(&v.to_le_bytes());
             }
-            // the tunnel ends as the client and the server see them
             let (ta, tb) = if r.first as usize != x { (r.tb, r.ta) } else { (r.ta, r.tb) };
             let ids = [
-                r.ip[x], r.ip[y], r.name, r.ja3, r.ja3s, r.ja4, r.ja4s, r.ja4h, r.ja4x, r.ja4t, r.ja4ts, ssh, l2, r.tun, ta, tb,
-                hassh, hasshs, r.tid,
+                r.ip[x], r.ip[y], r.name, r.ja3, r.ja3s, r.ja4, r.ja4s, r.ja4h, r.ja4x, r.ja4t, r.ja4ts, ssh, l2,
+                r.tun, ta, tb, hassh, hasshs, r.tid,
             ];
-            for (col, v) in cols[10..29].iter_mut().zip(ids) {
+            for (col, v) in cols[12..31].iter_mut().zip(ids) {
                 col.extend_from_slice(&v.to_le_bytes());
             }
-            for (col, v) in cols[29..33].iter_mut().zip([r.pk[x], r.pk[y], r.by[x], r.by[y]]) {
+            for (col, v) in cols[31..35].iter_mut().zip([r.pk[x], r.pk[y], r.by[x], r.by[y]]) {
                 col.extend_from_slice(&v.to_le_bytes());
             }
-            cols[33].extend_from_slice(&r.t0.to_le_bytes());
-            cols[34].extend_from_slice(&r.t1.to_le_bytes());
+            cols[35].extend_from_slice(&r.t0.to_le_bytes());
+            cols[36].extend_from_slice(&r.t1.to_le_bytes());
             if fid % BLOCK == BLOCK - 1 {
                 for (f, col) in files.iter_mut().zip(cols.iter_mut()) {
                     f.write_all(col)?;
@@ -2758,7 +3973,6 @@ impl Scanner {
         fs::write(out.join("ips.bin"), &ips)?;
         fs::write(out.join("strings.txt"), self.string_list.join("\n"))?;
 
-        // frames grouped by flow
         let n = self.pkt_flow.len();
         write_u32s(&out.join("pkt_flow.u32"), &self.pkt_flow)?;
         let mut ix = vec![0u64; nf + 1];
@@ -2811,7 +4025,56 @@ impl Scanner {
         }
         lines.sort_unstable();
         fs::write(out.join("dns.tsv"), lines.join("\n"))?;
+        let names = &self.ask_names;
+        let asks: Vec<String> =
+            self.asks.iter().map(|&(fid, id)| format!("{}\t{}", fid, names[id as usize - 1])).collect();
+        fs::write(out.join("asks.tsv"), asks.join("\n"))?;
 
+        if self.asks_cut != 0 {
+            let cut = self.asks_cut;
+            self.warnings.push(format!(
+                "{} DNS question name{} left out ({} a stream, {} in all)",
+                cut,
+                plural(cut),
+                ASKS_A_STREAM,
+                MAX_ASKS
+            ));
+        }
+        if self.names_full {
+            self.warnings.push(format!("names kept for {} addresses only", self.names.len()));
+        }
+        if self.appended != 0 {
+            self.warnings.push(format!("{} captures in one file, all read", self.appended + 1));
+        }
+        if self.undescribed != 0 {
+            let count = self.undescribed;
+            self.warnings.push(format!("{} packet{} on an undescribed interface skipped", count, plural(count)));
+        }
+        let dropped = self.drops[0].max(self.drops[1]);
+        if dropped != 0 {
+            self.warnings.push(format!("{} packet{} dropped by the capture interface", dropped, plural(dropped)));
+        }
+        if !unread.is_empty() {
+            self.warnings.push(unread_said(unread));
+        }
+        if self.overflow_packets != 0 {
+            let (limit, outside) = (self.max_flows, self.overflow_packets);
+            self.warnings.push(format!(
+                "stream limit {} reached: {} packet{} outside streams",
+                limit,
+                outside,
+                plural(outside)
+            ));
+        }
+        if self.backwards != 0 {
+            let (count, step) = (self.backwards, span(self.back_step));
+            self.warnings.push(format!(
+                "{} packet{} out of time order, largest step back {}",
+                count,
+                plural(count),
+                step
+            ));
+        }
         if self.damaged != 0 {
             let s = if self.damaged == 1 { "" } else { "s" };
             self.warnings.insert(0, format!("{} damaged spot{}, {} bytes skipped", self.damaged, s, self.skipped));
@@ -2825,12 +4088,25 @@ impl Scanner {
         let mut m = String::from("{");
         m.push_str(&format!("\"format\": {}, \"snaplen\": {}", json_str(self.format), self.snaplen));
         m.push_str(&format!(", \"app\": {}, \"os\": {}, \"hw\": {}", opt(&self.app), opt(&self.os), opt(&self.hw)));
+        m.push_str(&format!(", \"comment\": {}", opt(&self.comment)));
         if let Some((le, nanos, hdr)) = self.pcap {
-            m.push_str(&format!(", \"endian\": \"{}\", \"nanos\": {}, \"hdr\": {}", if le { "<" } else { ">" }, nanos, hdr));
+            m.push_str(&format!(
+                ", \"endian\": \"{}\", \"nanos\": {}, \"hdr\": {}",
+                if le { "<" } else { ">" },
+                nanos,
+                hdr
+            ));
         }
         m.push_str(&format!(", \"damaged\": {}, \"skipped\": {}", self.damaged, self.skipped));
+        m.push_str(&format!(", \"dropped\": {}", self.drops[0].max(self.drops[1])));
         m.push_str(&format!(", \"engine\": \"rust\", \"version\": {}", VERSION));
-        m.push_str(&format!(", \"packets\": {}, \"bytes\": {}, \"flows\": {}, \"ips\": {}", n, self.bytes, nf, self.ip_list.len()));
+        m.push_str(&format!(
+            ", \"packets\": {}, \"bytes\": {}, \"flows\": {}, \"ips\": {}",
+            n,
+            self.bytes,
+            nf,
+            self.ip_list.len()
+        ));
         m.push_str(&format!(
             ", \"first_ts\": {:?}, \"last_ts\": {:?}, \"truncated\": {}",
             self.first_ts.unwrap_or(0.0),
@@ -2846,10 +4122,16 @@ impl Scanner {
         ));
         m.push_str(&format!(
             ", \"ifaces\": {}",
-            list(self.ifaces.iter().map(|(s, lt, mult, offs)| format!("[{}, {}, {:?}, {:?}]", s, lt, mult, offs)).collect())
+            list(
+                self.ifaces
+                    .iter()
+                    .map(|(s, lt, mult, offs)| format!("[{}, {}, {:?}, {:?}]", s, lt, mult, offs))
+                    .collect()
+            )
         ));
         m.push_str(&format!(", \"interfaces\": {}", list(self.interfaces.iter().map(|w| json_str(w)).collect())));
-        m.push_str(&format!(", \"tl_scale\": {:?}, \"overflow_packets\": {}}}", self.tl_scale, self.overflow_packets));
+        m.push_str(&format!(", \"tl_scale\": {:?}, \"overflow_packets\": {}", self.tl_scale, self.overflow_packets));
+        m.push_str(&format!(", \"backwards\": {}, \"back_step\": {:?}}}", self.backwards, self.back_step));
         m
     }
 }
@@ -2867,6 +4149,18 @@ fn json_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A capture comment as text: control characters as spaces, the first COMMENT_MAX characters.
+fn comment(raw: &[u8]) -> String {
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text.to_string(),
+        Err(_) => raw.iter().map(|&c| c as char).collect(),
+    };
+    let plain: String =
+        text.chars().map(|c| if c < ' ' || ('\x7f'..'\u{a0}').contains(&c) { ' ' } else { c }).collect();
+    let kept: String = plain.trim_matches(' ').chars().take(COMMENT_MAX).collect();
+    kept.trim_matches(' ').to_string()
 }
 
 fn rstrip0(mut v: &[u8]) -> &[u8] {
@@ -2951,7 +4245,6 @@ impl Window {
         self.len -= drop;
         self.off = from - skip;
         if skip > 0 {
-            // nothing of it is in the buffer: go there instead of reading up to it
             self.f.seek(SeekFrom::Start(from))?;
             self.off = from;
             skip = 0;
@@ -3012,7 +4305,7 @@ fn scan(path: &str, out: &str, max_flows: usize) -> Result<(), String> {
         [0xa1, 0xb2, 0xcd, 0x34],
     ];
     let ng = head.len() >= 4 && head[..4] == [0x0a, 0x0d, 0x0d, 0x0a];
-    if !ng && !(head.len() == 24 && MAGICS.iter().any(|m| head[..4] == *m)) {
+    if !(ng || head.len() == 24 && MAGICS.iter().any(|m| head[..4] == *m)) {
         return Err("not a pcap or pcapng file".to_string());
     }
     let dir = PathBuf::from(out);
@@ -3026,7 +4319,7 @@ fn scan(path: &str, out: &str, max_flows: usize) -> Result<(), String> {
     }
     sc.write(&dir).map_err(io_err)?;
     sc.tick(size);
-    std::mem::forget(sc); // the process ends here: no need to hand the memory back piece by piece
+    std::mem::forget(sc);
     Ok(())
 }
 
@@ -3092,7 +4385,6 @@ fn main() {
             }
         },
         Some("version") => println!("{}", VERSION),
-        // digests of hex-encoded input, for checking the built-in hashes against a reference
         Some("md5") if args.len() == 3 => println!("{}", hash::md5_hex(&unhex(&args[2]))),
         Some("sha256") if args.len() == 3 => println!("{}", hash::sha256_hex(&unhex(&args[2]))),
         _ => {
@@ -3103,6 +4395,6 @@ fn main() {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    (0..b.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap_or(0)).collect()
+    let digits = |pair: &[u8]| std::str::from_utf8(pair).ok().and_then(|text| u8::from_str_radix(text, 16).ok());
+    s.as_bytes().chunks_exact(2).map(|pair| digits(pair).unwrap_or(0)).collect()
 }

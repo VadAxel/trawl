@@ -14,25 +14,24 @@ import sys
 import threading
 import time
 import warnings
+from array import array
 
 import pytest
 
 from py_func import tlsdec
-from py_func.tlsdec import KeyLog, decrypt, h2_messages, secrets_of_pcapng
+from py_func.tlsdec import SUITES, KeyLog, decrypt, h2_messages, secrets_of_pcapng
 
 H = bytes.fromhex
 OPENSSL = shutil.which("openssl")
 TSHARK = shutil.which("tshark") or "/Applications/Wireshark.app/Contents/MacOS/tshark"
 EDITCAP = shutil.which("editcap") or "/Applications/Wireshark.app/Contents/MacOS/editcap"
-NO_ETM = 0x00080000                                           # SSL_OP_NO_ENCRYPT_THEN_MAC
+NO_ETM = 0x00080000
 REQUEST = b"GET /secret.txt HTTP/1.1\r\nHost: example.test\r\n\r\n"
-BIG = bytes(range(256)) * 160                                 # 40960 bytes: three records
+BIG = bytes(range(256)) * 160
 
-
-# ---- the ciphers ----------------------------------------------------------------------------------------
 
 def test_aes_known_answers():
-    plain = H("00112233445566778899aabbccddeeff")             # FIPS-197, appendix C
+    plain = H("00112233445566778899aabbccddeeff")
     for key, want in ((bytes(range(16)), "69c4e0d86a7b0430d8cdb78070b4c55a"),
                       (bytes(range(24)), "dda97ca4864cdfe06eaf70a0ec0d7191"),
                       (bytes(range(32)), "8ea2b7ca516745bfeafc49904b496089")):
@@ -42,13 +41,13 @@ def test_aes_known_answers():
     rnd = random.Random(5)
     for size in (16, 24, 32):
         aes = tlsdec._Aes(bytes(rnd.randrange(256) for _ in range(size)))
-        for n in (1, 2, 3, 7, 64, 300):                       # many blocks at once are the single blocks side by side
+        for n in (1, 2, 3, 7, 64, 300):
             data = bytes(rnd.randrange(256) for _ in range(16 * n))
             enc = aes.encrypt(data)
             assert enc == b"".join(aes.encrypt(data[i:i + 16]) for i in range(0, len(data), 16))
             assert aes.decrypt(enc) == data
             iv = bytes(rnd.randrange(256) for _ in range(16))
-            chained, prev = b"", iv                           # CBC, built here from single blocks
+            chained, prev = b"", iv
             for i in range(0, len(data), 16):
                 prev = aes.encrypt(tlsdec._xor(data[i:i + 16], prev))
                 chained += prev
@@ -58,7 +57,7 @@ def test_aes_known_answers():
 
 
 def test_gcm_known_answers():
-    gcm = tlsdec._Gcm(bytes(16))                              # McGrew & Viega, test cases 1 and 2
+    gcm = tlsdec._Gcm(bytes(16))
     assert gcm.seal(bytes(12), b"", b"").hex() == "58e2fccefa7e3061367f1d57a4e7455a"
     assert gcm.seal(bytes(12), b"", bytes(16)).hex() == "0388dace60b6a392f328c2b971b2fe78" "ab6e47d42cec13bdf53a67b21257bddf"
     rnd = random.Random(6)
@@ -78,20 +77,20 @@ def test_gcm_known_answers():
 
 
 def test_chacha20_poly1305_known_answers():
-    stream = tlsdec._chacha(bytes(range(32)), H("000000090000004a00000000"), 1, 1)      # RFC 8439, 2.3.2
+    stream = tlsdec._chacha(bytes(range(32)), H("000000090000004a00000000"), 1, 1)
     assert stream.hex() == ("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
                             "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
-    key = H("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")           # 2.5.2
+    key = H("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
     assert tlsdec._poly1305(key, b"Cryptographic Forum Research Group").hex() == "a8061dc1305136c6c22b8baf0c0127a9"
     msg = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
-    sealed = tlsdec._ChaCha(bytes(range(0x80, 0xA0))).seal(H("070000004041424344454647"), H("50515253c0c1c2c3c4c5c6c7"), msg)       # 2.8.2
+    sealed = tlsdec._ChaCha(bytes(range(0x80, 0xA0))).seal(H("070000004041424344454647"), H("50515253c0c1c2c3c4c5c6c7"), msg)
     assert sealed.hex() == ("d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
                             "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
                             "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
                             "3ff4def08e4b7a9de576d26586cec64b6116" "1ae10b594f09e26a7e902ecbd0600691")
     cipher = tlsdec._ChaCha(bytes(range(32)))
     rnd = random.Random(7)
-    for size in (0, 1, 63, 64, 65, 1000, 16384, 70000):       # one block, many, and more than a batch
+    for size in (0, 1, 63, 64, 65, 1000, 16384, 70000):
         nonce = bytes(rnd.randrange(256) for _ in range(12))
         msg = bytes(rnd.randrange(256) for _ in range(size))
         sealed = cipher.seal(nonce, b"aad", msg)
@@ -103,15 +102,13 @@ def test_chacha20_poly1305_known_answers():
 
 
 def test_key_derivation():
-    prk = H("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")           # RFC 5869, test case 1
+    prk = H("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
     okm = tlsdec._hkdf_expand("sha256", prk, H("f0f1f2f3f4f5f6f7f8f9"), 42)
     assert okm.hex() == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
     assert len(tlsdec._expand_label("sha384", bytes(48), b"key", 32)) == 32
     assert len(tlsdec._prf(0x0303, "sha256", b"s" * 48, b"key expansion", b"r" * 64, 104)) == 104
     assert tlsdec._prf(0x0303, "sha256", b"s", b"l", b"x", 80)[:32] == tlsdec._prf(0x0303, "sha256", b"s", b"l", b"x", 32)
 
-
-# ---- the key log, and the secrets a pcapng carries ------------------------------------------------------------
 
 def test_key_log_lines():
     r1, r2 = "11" * 32, "22" * 32
@@ -122,9 +119,9 @@ def test_key_log_lines():
         "SERVER_HANDSHAKE_TRAFFIC_SECRET %s %s\r" % (r2, "cc" * 32),
         "CLIENT_TRAFFIC_SECRET_0 %s %s" % (r2, "dd" * 48),
         "",
-        "CLIENT_RANDOM %s" % r1,                              # too few fields
-        "CLIENT_RANDOM zz%s %s" % (r1[2:], "aa" * 48),        # not hex
-        "CLIENT_RANDOM %s %s" % (r1[:20], "aa" * 48),         # not a random
+        "CLIENT_RANDOM %s" % r1,
+        "CLIENT_RANDOM zz%s %s" % (r1[2:], "aa" * 48),
+        "CLIENT_RANDOM %s %s" % (r1[:20], "aa" * 48),
         "SOMETHING_ELSE %s %s" % (r1, "aa" * 48),
         "RSA 0123456789abcdef %s" % ("aa" * 48),
         "\x00\xff garbage \x80",
@@ -134,7 +131,7 @@ def test_key_log_lines():
     assert keys.get(H(r2), "CLIENT_HANDSHAKE_TRAFFIC_SECRET") == H("bb" * 32) and keys.get(H(r2), "SERVER_HANDSHAKE_TRAFFIC_SECRET") == H("cc" * 32)
     assert keys.get(H(r2), "CLIENT_RANDOM") is None and keys.get(b"nothing", "CLIENT_RANDOM") is None
     assert keys.add(text.encode()) == 4 and len(keys) == 2 and KeyLog().add(b"\xff\xfe\x00") == 0
-    assert len(KeyLog()) == 0 and KeyLog()                    # an empty log is still a log
+    assert len(KeyLog()) == 0 and KeyLog()
     assert keys.add("CLIENT_RANDOM %s %s\n" % ("33" * 32, "ee" * 48)) == 1 and len(keys) == 3
 
 
@@ -149,7 +146,7 @@ def _pcapng(end, secrets, packets=2):
     for i, text in enumerate(secrets):
         out += _block(end, 6, struct.pack(end + "IIIII", 0, 0, i, 4, 4) + b"\x00\x01\x02\x03")
         out += _block(end, 10, struct.pack(end + "II", 0x544C534B, len(text)) + text)
-    out += _block(end, 10, struct.pack(end + "II", 0x12345678, 4) + b"skip")                # secrets of another kind
+    out += _block(end, 10, struct.pack(end + "II", 0x12345678, 4) + b"skip")
     for i in range(packets):
         out += _block(end, 6, struct.pack(end + "IIIII", 0, 0, i, 4, 4) + b"\x00\x01\x02\x03")
     return out
@@ -164,16 +161,16 @@ def test_secrets_of_a_pcapng(tmp_path):
             fh.write(_pcapng(end, [one, two]))
         got = secrets_of_pcapng(path)
         assert got == one + b"\n" + two and len(KeyLog(got)) == 2
-    with open(path, "wb") as fh:                              # a second section, in the other byte order
+    with open(path, "wb") as fh:
         fh.write(_pcapng("<", [one]) + _pcapng(">", [two]))
     assert len(KeyLog(secrets_of_pcapng(path))) == 2
     whole = _pcapng("<", [one, two])
-    for cut in range(0, len(whole), 7):                       # cut anywhere: what was whole before the cut
+    for cut in range(0, len(whole), 7):
         with open(path, "wb") as fh:
             fh.write(whole[:cut])
         assert secrets_of_pcapng(path) in (b"", one, one + b"\n" + two)
     rnd = random.Random(3)
-    for _ in range(300):                                      # damage anywhere
+    for _ in range(300):
         bad = bytearray(whole)
         for _ in range(rnd.randrange(1, 6)):
             bad[rnd.randrange(len(bad))] = rnd.randrange(256)
@@ -182,14 +179,12 @@ def test_secrets_of_a_pcapng(tmp_path):
         assert isinstance(secrets_of_pcapng(path), bytes)
     with open(path, "wb") as fh:
         fh.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1) + bytes(40))
-    assert secrets_of_pcapng(path) == b""                     # a classic pcap has none
+    assert secrets_of_pcapng(path) == b""
     with open(path, "wb") as fh:
         fh.write(_pcapng("<", [], 3))
     assert secrets_of_pcapng(path) == b"" and secrets_of_pcapng(str(tmp_path / "missing")) == b""
-    assert secrets_of_pcapng(str(tmp_path)) == b""            # a folder
+    assert secrets_of_pcapng(str(tmp_path)) == b""
 
-
-# ---- real handshakes ----------------------------------------------------------------------------------------
 
 class Peer:
     """A client and a server of the ssl module, wired back to back in memory; what crossed the wire is kept."""
@@ -199,8 +194,8 @@ class Peer:
         self.client = client.wrap_bio(self.cin, self.cout, server_hostname=sni, session=session)
         self.server = server.wrap_bio(self.sin, self.sout, server_side=True)
         self.raw = [bytearray(), bytearray()]
-        self.order = []                                       # (side, raw bytes) as they crossed
-        self.said = []                                        # (side, plaintext) as it was said
+        self.order = []
+        self.said = []
 
     def pump(self):
         for side, src, dst in ((0, self.cout, self.sin), (1, self.sout, self.cin)):
@@ -271,7 +266,7 @@ def pki(tmp_path_factory):
 
 def contexts(pki, cert="rsa", ciphers=None, lo=None, hi=None, server_options=0, curve=None, dh=False, log=None):
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")                       # the old versions are asked for on purpose
+        warnings.simplefilter("ignore")
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server.load_cert_chain(*pki[cert])
         client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -316,7 +311,7 @@ def check(peer, keys, version, **kw):
     assert r.data == (b"".join(d for s, d in peer.said if s == 0), b"".join(d for s, d in peer.said if s == 1))
     assert r.version == version and r.sni == "example.test" and r.prefix == (b"", b"") and not r.cut
     name = peer.client.cipher()[0]
-    assert r.suite_name == name or tlsdec.SUITES[r.suite][2] == peer.client.cipher()[2] // 8      # OpenSSL has its own names before 1.3
+    assert r.suite_name == name or tlsdec.SUITES[r.suite][2] == peer.client.cipher()[2] // 8
     return r
 
 
@@ -327,12 +322,12 @@ def test_tls13(pki):
     r = check(peer, keys, 0x0304)
     assert r.records >= 8 and r.suite >> 8 == 0x13 and not r.resumed
     with open(pki["rsa"][0]) as fh:
-        assert r.certs == [ssl.PEM_cert_to_DER_cert(fh.read())]                           # seen only because it was decrypted
+        assert r.certs == [ssl.PEM_cert_to_DER_cert(fh.read())]
     assert check(peer, keys, 0x0304, full=True).records == r.records
     c2s, s2c = peer.streams()
-    assert decrypt(bytearray(c2s), memoryview(s2c), open(pki["log"]).read(), peer.order).chunks == peer.said       # other types of the same
-    assert decrypt(c2s, s2c, keys).chunks == [(0, r.data[0]), (1, r.data[1])]            # no order: the client's first
-    assert decrypt(c2s, s2c, keys, [(s, bytes(n)) for s, n in peer.order]).chunks == peer.said                    # chunks instead of counts
+    assert decrypt(bytearray(c2s), memoryview(s2c), open(pki["log"]).read(), peer.order).chunks == peer.said
+    assert decrypt(c2s, s2c, keys).chunks == [(0, r.data[0]), (1, r.data[1])]
+    assert decrypt(c2s, s2c, keys, [(s, bytes(n)) for s, n in peer.order]).chunks == peer.said
 
 
 def _child(cert, key, out):
@@ -364,7 +359,7 @@ def test_tls13_suites(pki, tmp_path, suite):
     assert r.ok and not r.why and r.chunks == said and r.suite_name == suite and r.version == 0x0304 and len(r.certs) == 1
 
 
-TLS12 = [  # OpenSSL's name, the suite, the certificate, Diffie-Hellman parameters needed
+TLS12 = [
     ("ECDHE-RSA-AES128-GCM-SHA256", 0xC02F, "rsa", False), ("ECDHE-RSA-AES256-GCM-SHA384", 0xC030, "rsa", False),
     ("ECDHE-RSA-CHACHA20-POLY1305", 0xCCA8, "rsa", False), ("AES128-GCM-SHA256", 0x009C, "rsa", False), ("AES256-GCM-SHA384", 0x009D, "rsa", False),
     ("DHE-RSA-AES128-GCM-SHA256", 0x009E, "rsa", True), ("DHE-RSA-AES256-GCM-SHA384", 0x009F, "rsa", True),
@@ -390,16 +385,16 @@ def test_tls12_suites(pki, name, suite, cert, dh):
     peer = connect(pki, cert=cert, ciphers=name, hi=ssl.TLSVersion.TLSv1_2, dh=dh).talk()
     keys = KeyLog.load(pki["log"])
     r = check(peer, keys, 0x0303)
-    assert r.suite == suite and r.records == 8 and len(r.certs) == 1 and not r.resumed          # two Finished, six of data
+    assert r.suite == suite and r.records == 8 and len(r.certs) == 1 and not r.resumed
     assert check(peer, keys, 0x0303, full=True).chunks == r.chunks
-    if tlsdec.SUITES[suite][1] == "cbc":                      # OpenSSL talking to itself agrees on encrypt-then-MAC
+    if tlsdec.SUITES[suite][1] == "cbc":
         assert b"\x00\x16\x00\x00" in peer.streams()[1][:200]
 
 
 @pytest.mark.parametrize("name", ["AES128-SHA", "ECDHE-RSA-AES256-SHA384", "AES256-SHA256"])
 def test_cbc_with_the_mac_inside(pki, name):
     peer = connect(pki, ciphers=name, hi=ssl.TLSVersion.TLSv1_2, server_options=NO_ETM).talk()
-    assert b"\x00\x16\x00\x00" not in peer.streams()[1][:200]                             # no encrypt-then-MAC this time
+    assert b"\x00\x16\x00\x00" not in peer.streams()[1][:200]
     check(peer, KeyLog.load(pki["log"]), 0x0303)
 
 
@@ -416,7 +411,7 @@ def test_older_versions(pki, version, number, options):
 
 
 def test_hello_retry(pki):
-    peer = connect(pki, curve="secp384r1").talk()             # a group the client sent no key for
+    peer = connect(pki, curve="secp384r1").talk()
     c2s, s2c = peer.streams()
     if tlsdec._HRR not in s2c:
         pytest.skip("the local OpenSSL did not ask for a retry")
@@ -439,16 +434,15 @@ def test_resumption(pki, tmp_path, kind):
     keys = KeyLog.load(log)
     r1, r2 = check(first, keys, version), check(second, keys, version)
     assert not r1.resumed and r2.resumed and len(r1.certs) == 1 and r2.certs == []
-    # without the resumed session's own line
     keys = KeyLog("\n".join(lines))
     r = decrypt(*second.streams(), keys, second.order)
     assert not r.ok and r.why == "no keys for this session" and r.chunks == [] and r.version == version and r.sni == "example.test"
     check(first, keys, version)
     r = decrypt(*second.streams(), keys, second.order)
     if kind == "psk":
-        assert not r.ok and r.why == "no keys for this session"                           # TLS 1.3 has new secrets every time
+        assert not r.ok and r.why == "no keys for this session"
     else:
-        assert r.ok and r.chunks == second.said and r.resumed                              # TLS 1.2 goes on with the master secret seen before
+        assert r.ok and r.chunks == second.said and r.resumed
 
 
 def test_wrong_keys_no_keys_and_no_tls(pki):
@@ -478,7 +472,12 @@ def test_wrong_keys_no_keys_and_no_tls(pki):
 def test_a_suite_that_is_not_supported(pki):
     peer = connect(pki, ciphers="CAMELLIA256-SHA", hi=ssl.TLSVersion.TLSv1_2).talk()
     r = decrypt(*peer.streams(), KeyLog.load(pki["log"]), peer.order)
-    assert not r.ok and r.why == "suite 0x0084 not supported" and r.suite == 0x0084 and r.sni == "example.test"
+    assert not r.ok and r.why == "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA (0x0084) not supported" and r.suite == 0x0084 and r.sni == "example.test"
+    assert r.suite_name == "TLS_RSA_WITH_CAMELLIA_256_CBC_SHA"
+    c2s, s2c = peer.streams()
+    r = decrypt(c2s, s2c.replace(b"\x00\x84\x00", b"\x00\xfe\x00", 1), KeyLog.load(pki["log"]), peer.order)
+    assert not r.ok and r.why == "suite 0x00fe not supported" and r.suite_name == ""
+    assert not set(tlsdec._OTHER_SUITES) & set(SUITES) and all(name.startswith("TLS_") for name in tlsdec._OTHER_SUITES.values())
 
 
 @pytest.mark.parametrize("kw", [{}, {"hi": ssl.TLSVersion.TLSv1_2}, {"hi": ssl.TLSVersion.TLSv1_2, "ciphers": "AES256-SHA256"}], ids=["1.3", "1.2 gcm", "1.2 cbc"])
@@ -488,7 +487,7 @@ def test_streams_cut_short(pki, kw):
     c2s, s2c = peer.streams()
     whole = decrypt(c2s, s2c, keys, peer.order)
     assert whole.chunks == peer.said
-    for cut in list(range(0, len(s2c), 211)) + [len(s2c) - 1]:                            # the capture ended in the middle
+    for cut in list(range(0, len(s2c), 211)) + [len(s2c) - 1]:
         r = decrypt(c2s, s2c[:cut], keys, peer.order)
         assert whole.data[1].startswith(r.data[1]) and (r.ok or not r.data[1])
         assert r.data[0] in (whole.data[0], b"")
@@ -508,18 +507,17 @@ def test_damage_inside(pki):
         recs = tlsdec._records(s2c, 0)[0]
         big = [i for i, r in enumerate(recs) if r[3] - r[2] > 16000]
         assert len(big) >= 2
-        _, _, a, b = recs[big[1]]                             # the second of the large records
+        _, _, a, b = recs[big[1]]
         bad = bytearray(s2c)
         bad[(a + b) // 2] ^= 0x01
         whole = decrypt(c2s, s2c, keys, peer.order).data[1]
         r = decrypt(c2s, bytes(bad), keys, peer.order, full=True)
         assert r.ok and r.why == "stream damaged at record %d (server)" % (big[1] + 1) and whole.startswith(r.data[1]) and 16000 < len(r.data[1]) < len(whole)
         r = decrypt(c2s, bytes(bad), keys, peer.order)
-        if sure:                                              # CBC: every MAC is checked
+        if sure:
             assert r.why == "stream damaged at record %d (server)" % (big[1] + 1) and whole.startswith(r.data[1])
-        else:                                                 # a stream cipher: one byte differs, and that is not noticed
+        else:
             assert not r.why and len(r.data[1]) == len(whole) and sum(x != y for x, y in zip(r.data[1], whole)) == 1
-        # a record header that is no record header
         bad = bytearray(s2c)
         bad[recs[big[1]][2] - 5] = 0x99
         r = decrypt(c2s, bytes(bad), keys, peer.order)
@@ -550,15 +548,12 @@ def test_starttls(pki):
         r = decrypt(c2s, s2c, KeyLog.load(pki["log"]), order)
         assert r.ok and not r.why and r.chunks == peer.said
         assert r.prefix == (b"EHLO laptop\r\nSTARTTLS\r\n", b"220 mail.example ESMTP\r\n250-mail.example\r\n250 STARTTLS\r\n220 go ahead\r\n")
-        # bytes that look like the start of a record, or of a hello, before the real one
         fake = b"\x16\x03\x01\x00\x30\x01\x00\x00\x2c\x03\x03" + bytes(32) + b"\x40" + bytes(8)
         for junk in (b"\x16\x03\x01 not a hello \x16\x03", fake, fake + b"\x16\x03\x03\x00"):
             r = decrypt(junk + c2s, b"\x16\x03\x03\x00\x30\x02\x00\x00\x2c\x03\x03" + bytes(32) + b"\x99" + bytes(8) + s2c, KeyLog.load(pki["log"]))
             assert r.ok and r.data == (b"".join(d for s, d in peer.said if s == 0), b"".join(d for s, d in peer.said if s == 1))
             assert r.prefix[0].startswith(junk) and len(r.prefix[1]) == len(s2c) - len(peer.streams()[1]) + 52
 
-
-# ---- sessions written by hand ---------------------------------------------------------------------------------
 
 class Fake13:
     """TLS 1.3 as a capture would hold it, with secrets picked here and records sealed by the module's own
@@ -582,7 +577,7 @@ class Fake13:
         ext = struct.pack(">HHH", 43, 2, 0x0304)
         hello = b"\x03\x03" + bytes(rnd.randrange(256) for _ in range(32)) + b"\x20" + bytes(32) + struct.pack(">HB", suite, 0) + struct.pack(">H", len(ext)) + ext
         self.plain(1, 22, b"\x02" + len(hello).to_bytes(3, "big") + hello)
-        self.plain(1, 20, b"\x01")                            # as real servers send it
+        self.plain(1, 20, b"\x01")
 
     def plain(self, side, kind, body):
         self.raw[side] += bytes((kind, 3, 3)) + struct.pack(">H", len(body)) + body
@@ -611,7 +606,7 @@ class Fake13:
         chain = len(cert).to_bytes(3, "big") + cert + b"\x00\x00"
         flight = self.message(8, struct.pack(">H", len(ee)) + ee) + self.message(11, b"\x00" + len(chain).to_bytes(3, "big") + chain) \
             + self.message(15, bytes(8)) + self.message(20, bytes(self.size))
-        if split:                                             # messages that do not end where records do
+        if split:
             for i in range(0, len(flight), split):
                 self.seal(1, "SERVER_HANDSHAKE_TRAFFIC_SECRET", 22, flight[i:i + split])
         else:
@@ -634,10 +629,10 @@ def test_key_updates_and_padding(suite):
     f.server_flight(split=23)
     f.client_finished()
     f.seal(0, "CLIENT_TRAFFIC_SECRET_0", 23, b"question one", pad=40)
-    f.seal(1, "SERVER_TRAFFIC_SECRET_0", 22, f.message(4, bytes(30)))                     # a session ticket
+    f.seal(1, "SERVER_TRAFFIC_SECRET_0", 22, f.message(4, bytes(30)))
     f.seal(1, "SERVER_TRAFFIC_SECRET_0", 23, b"answer one")
-    f.seal(1, "SERVER_TRAFFIC_SECRET_0", 23, b"")                                         # nothing but padding
-    f.seal(1, "SERVER_TRAFFIC_SECRET_0", 22, f.message(24, b"\x01"), pad=3)               # KeyUpdate
+    f.seal(1, "SERVER_TRAFFIC_SECRET_0", 23, b"")
+    f.seal(1, "SERVER_TRAFFIC_SECRET_0", 22, f.message(24, b"\x01"), pad=3)
     s1 = f.key(1, "SERVER_TRAFFIC_SECRET_0").next()
     f.seal(1, s1, 23, b"answer two")
     f.seal(0, "CLIENT_TRAFFIC_SECRET_0", 22, f.message(24, b"\x00"))
@@ -646,12 +641,12 @@ def test_key_updates_and_padding(suite):
     f.seal(0, c1, 22, f.message(24, b"\x00"))
     c2 = c1.next()
     f.seal(0, c2, 23, BIG[:16000])
-    f.seal(1, s1, 21, b"\x01\x00")                                                        # close_notify
+    f.seal(1, s1, 21, b"\x01\x00")
     r = f.run()
     assert r.ok and not r.why, r
     assert r.chunks == [(0, b"question one"), (1, b"answer oneanswer two"), (0, b"question two" + BIG[:16000])]
     assert r.certs == [b"\x30\x03\x02\x01\x05"] and r.alpn == "h2" and r.sni == "example.test" and r.suite == suite
-    assert r.records == len(tlsdec._records(bytes(f.raw[0]), 0)[0]) + len(tlsdec._records(bytes(f.raw[1]), 0)[0]) - 4      # all but hellos and CCS
+    assert r.records == len(tlsdec._records(bytes(f.raw[0]), 0)[0]) + len(tlsdec._records(bytes(f.raw[1]), 0)[0]) - 4
     assert f.run(full=True).chunks == r.chunks
 
 
@@ -663,7 +658,7 @@ def test_early_data():
         f.server_flight(early=accepted)
         if accepted:
             f.plain(0, 20, b"\x01")
-            f.seal(0, "CLIENT_EARLY_TRAFFIC_SECRET", 22, f.message(5, b""))               # EndOfEarlyData
+            f.seal(0, "CLIENT_EARLY_TRAFFIC_SECRET", 22, f.message(5, b""))
             f.seal(0, "CLIENT_HANDSHAKE_TRAFFIC_SECRET", 22, f.message(20, bytes(32)))
         else:
             f.client_finished()
@@ -673,12 +668,10 @@ def test_early_data():
         assert r.ok and not r.why, r
         assert r.data == (b"GET /early HTTP/1.1\r\n\r\nmore of itGET /later HTTP/1.1\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n") and r.early == 33
         assert r.chunks == [(0, r.data[0]), (1, r.data[1])]
-        # the log has no early secret: those records are passed over, the rest is read
         r = f.run(f.log(without=("CLIENT_EARLY_TRAFFIC_SECRET",)))
         assert r.ok and r.data == (b"GET /later HTTP/1.1\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\n") and r.early == 0
         if accepted:
             assert r.why == "" and r.records == 4
-    # sent under the other suite with the same hash (the server then never takes it): still read
     f = Fake13(0x1301, early=True)
     other = tlsdec._Key13("x", 0x1303, f.secrets["CLIENT_EARLY_TRAFFIC_SECRET"])
     f.seal(0, other, 23, b"early, in another cipher")
@@ -701,19 +694,19 @@ def test_a_log_with_lines_missing():
 
     f = session()
     r = f.run(f.log(without=("CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET")))
-    assert r.ok and r.data == (b"question", b"answer") and r.certs == [] and r.records == 2           # the handshake stays closed
+    assert r.ok and r.data == (b"question", b"answer") and r.certs == [] and r.records == 2
     r = f.run(f.log(without=("CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0")))
     assert r.ok and r.data == (b"", b"") and len(r.certs) == 1 and r.why == "no keys for the rest of this session"
     r = f.run(f.log(without=("SERVER_HANDSHAKE_TRAFFIC_SECRET", "SERVER_TRAFFIC_SECRET_0")))
     assert r.ok and r.data == (b"question", b"") and r.why == "no keys for what the server sent"
-    r = f.run(KeyLog("CLIENT_TRAFFIC_SECRET_0 %s %s" % (f.random.hex(), "00" * 16)))                    # a secret of the wrong size
+    r = f.run(KeyLog("CLIENT_TRAFFIC_SECRET_0 %s %s" % (f.random.hex(), "00" * 16)))
     assert not r.ok and r.why == "no keys for this session"
     other = session()
-    other.secrets["SERVER_TRAFFIC_SECRET_0"] = bytes(32)                                                 # the handshake fits, the rest does not
+    other.secrets["SERVER_TRAFFIC_SECRET_0"] = bytes(32)
     r = f.run(other.log())
-    assert r.ok and r.data == (b"question", b"") and r.why == "stream damaged at record 4 (server)"
+    assert r.ok and r.data == (b"question", b"") and r.why == "handshake decrypted, the keys for the data do not fit"
     f = session()
-    f.plain(1, 21, b"\x02\x28")                                                                          # an alert in the clear ends it
+    f.plain(1, 21, b"\x02\x28")
     f.seal(1, "SERVER_TRAFFIC_SECRET_0", 23, b"never read")
     assert f.run().data == (b"question", b"answer")
 
@@ -727,7 +720,149 @@ def test_tls13_suite_and_version_must_agree():
     assert not decrypt(bytes(f.raw[0]), raw, f.log()).ok
 
 
-# ---- damage of every kind -----------------------------------------------------------------------------------
+class Fake12:
+    """TLS 1.2 with AES-GCM as a capture would hold it, sealed by the module's own cipher: for what the ssl
+    module cannot be made to do, a renegotiation."""
+
+    def __init__(self, seed=5):
+        self.rnd = random.Random(seed)
+        self.raw = [bytearray(), bytearray()]
+        self.order = []
+        self.lines = []
+        self.masters = []
+        self.keys = [None, None]
+        self.seq = [0, 0]
+
+    def some(self, n):
+        return bytes(self.rnd.randrange(256) for _ in range(n))
+
+    def send(self, side, kind, body):
+        key = self.keys[side]
+        if key is not None:
+            explicit = struct.pack(">Q", self.seq[side])
+            aad = struct.pack(">QBHH", self.seq[side], kind, 0x0303, len(body))
+            body = explicit + key.aead.seal(key.salt + explicit, aad, body)
+            self.seq[side] += 1
+        self.raw[side] += bytes((kind, 3, 3)) + struct.pack(">H", len(body)) + body
+        self.order.append((side, len(body) + 5))
+
+    def handshake(self, suite, sid, cert=b"", ticket=b""):
+        random_, srandom, master = self.some(32), self.some(32), self.some(48)
+        self.lines.append("CLIENT_RANDOM %s %s" % (random_.hex(), master.hex()))
+        self.masters.append(master)
+        self.send(0, 22, Fake13.message(1, b"\x03\x03" + random_ + b"\x00" + struct.pack(">HHH", 4, suite, 0x00FF) + b"\x01\x00\x00\x00"))
+        hello = b"\x03\x03" + srandom + bytes((len(sid),)) + sid + struct.pack(">HB", suite, 0) + b"\x00\x00"
+        self.send(1, 22, Fake13.message(2, hello) + Fake13.message(14, b""))
+        if cert:
+            chain = len(cert).to_bytes(3, "big") + cert
+            self.send(0, 22, Fake13.message(11, len(chain).to_bytes(3, "big") + chain))
+        if ticket:
+            self.send(1, 22, Fake13.message(4, bytes(4) + struct.pack(">H", len(ticket)) + ticket))
+        fresh = tlsdec._keys12(0x0303, suite, master, random_, srandom, False)
+        for side in (0, 1):
+            self.send(side, 20, b"\x01")
+            self.keys[side], self.seq[side] = fresh[side], 0
+            self.send(side, 22, Fake13.message(20, bytes(12)))
+        return self
+
+    def streams(self):
+        return bytes(self.raw[0]), bytes(self.raw[1])
+
+
+def test_renegotiation():
+    cert = b"\x30\x03\x02\x01\x07"
+    f = Fake12().handshake(0xC02F, b"\x01" * 32, ticket=b"first ticket")
+    f.send(0, 23, b"before")
+    f.send(1, 23, b"erofeb")
+    answered = len(f.raw[1])
+    f.send(1, 22, Fake13.message(0, b""))
+    f.handshake(0xC030, b"\x02" * 32, cert, b"second ticket")
+    f.send(0, 23, b"after")
+    f.send(1, 23, b"retfa")
+    c2s, s2c = f.streams()
+    keys = KeyLog("\n".join(f.lines))
+    r = decrypt(c2s, s2c, keys, f.order)
+    assert r.ok and r.why == "" and r.data == (b"beforeafter", b"erofebretfa") and not r.resumed
+    assert r.chunks == [(0, b"before"), (1, b"erofeb"), (0, b"after"), (1, b"retfa")] and r.certs == [cert]
+    assert keys.sessions == {b"\x01" * 32: f.masters[0], b"first ticket": f.masters[0], b"\x02" * 32: f.masters[1], b"second ticket": f.masters[1]}
+    assert decrypt(c2s, s2c, keys, f.order, full=True).data == r.data
+    r = decrypt(c2s, s2c, KeyLog(f.lines[0]), f.order)
+    assert r.ok and r.data == (b"before", b"erofeb") and r.why == "no keys after the renegotiation"
+    wrong = f.lines[1][:-2] + ("00" if f.lines[1][-2:] != "00" else "01")
+    r = decrypt(c2s, s2c, KeyLog(f.lines[0] + "\n" + wrong), f.order)
+    assert r.ok and r.data == (b"before", b"erofeb") and r.why == "keys do not fit after the renegotiation"
+    r = decrypt(c2s, s2c[:answered], keys, f.order)
+    assert r.ok and r.data == (b"before", b"erofeb") and r.why == "renegotiated: the rest is not read"
+    r = decrypt(c2s, s2c[:-1] + bytes((s2c[-1] ^ 1,)), keys, f.order, full=True)
+    assert r.ok and r.data == (b"beforeafter", b"erofeb") and r.why == "stream damaged at record 11 (server)"
+
+
+def test_a_renegotiation_to_a_suite_that_is_not_supported():
+    f = Fake12().handshake(0xC02F, b"")
+    f.send(0, 23, b"before")
+    hello = b"\x03\x03" + bytes(32) + b"\x00" + struct.pack(">HHH", 4, 0xC09C, 0x00FF) + b"\x01\x00\x00\x00"
+    f.send(0, 22, Fake13.message(1, hello))
+    f.send(1, 22, Fake13.message(2, b"\x03\x03" + bytes(33) + struct.pack(">HB", 0xC09C, 0) + b"\x00\x00"))
+    for side in (0, 1):
+        f.send(side, 20, b"\x01")
+        f.send(side, 23, b"never read")
+    r = decrypt(*f.streams(), KeyLog(f.lines[0]), f.order)
+    assert r.ok and r.data == (b"before", b"") and r.why == "TLS_RSA_WITH_AES_128_CCM (0xc09c) not supported"
+
+
+def test_a_draft_of_tls13_is_named():
+    f = Fake13()
+    raw = bytes(f.raw[1]).replace(struct.pack(">HHH", 43, 2, 0x0304), struct.pack(">HHH", 43, 2, 0x7F1C))
+    r = decrypt(bytes(f.raw[0]), raw, f.log())
+    assert not r.ok and r.why == "TLS 1.3 draft 28 not supported" and r.version_name == "TLS 1.3 draft 28"
+    hello = b"\x7f\x14" + bytes(32) + struct.pack(">HH", 0x1303, 6) + struct.pack(">HHH", 40, 2, 0)
+    raw = b"\x16\x03\x01" + struct.pack(">H", len(hello) + 4) + Fake13.message(2, hello)
+    r = decrypt(bytes(f.raw[0]), raw, f.log())
+    assert not r.ok and r.why == "TLS 1.3 draft 20 not supported" and r.version == 0x7F14
+    raw = bytes(f.raw[1]).replace(bytes(32) + struct.pack(">HB", 0x1301, 0), bytes(32) + struct.pack(">HB", 0x1304, 0))
+    r = decrypt(bytes(f.raw[0]), raw, f.log())
+    assert not r.ok and r.why == "TLS_AES_128_CCM_SHA256 (0x1304) not supported"
+
+
+def test_when_the_plaintext_arrived():
+    f = Fake13()
+    f.server_flight()
+    f.client_finished()
+    sent = {}
+    for side, label, text in ((0, "CLIENT", b"question"), (1, "SERVER", b"ans"), (1, "SERVER", b"wer"), (0, "CLIENT", b"again")):
+        sent[text] = 100.0 + len(f.order)
+        f.seal(side, label + "_TRAFFIC_SECRET_0", 23, text)
+    at = (array("Q"), array("d")), (array("Q"), array("d"))
+    for k, (side, n) in enumerate(f.order):
+        at[side][0].append(sum(size for who, size in f.order[:k] if who == side))
+        at[side][1].append(100.0 + k)
+    r = f.run(at=at)
+    assert r.chunks == [(0, b"question"), (1, b"answer"), (0, b"again")]
+    assert r.times == [sent[b"question"], sent[b"ans"], sent[b"again"]]
+    assert [list(part) for part in r.at[0]] == [[0, 8], [sent[b"question"], sent[b"again"]]]
+    assert [list(part) for part in r.at[1]] == [[0, 3], [sent[b"ans"], sent[b"wer"]]]
+    late = at[0][0][-1] + 3
+    at[0][0].append(late)
+    at[0][1].append(500.0)
+    assert f.run(at=at).times[-1] == 500.0
+    r = f.run()
+    assert r.times == [None, None, None] and [len(part) for side in r.at for part in side] == [0, 0, 0, 0]
+    assert f.run(at=((array("Q"), array("d")), at[1])).times == [None, sent[b"ans"], None]
+
+
+def test_secrets_blocks_larger_than_the_buffer(tmp_path):
+    one = b"CLIENT_RANDOM %s %s\n" % (b"11" * 32, b"aa" * 48)
+    big = b"# " + b"x" * 5000 + b"\n" + b"CLIENT_RANDOM %s %s\n" % (b"22" * 32, b"bb" * 48)
+    path = str(tmp_path / "c.pcapng")
+    for end in "<>":
+        with open(path, "wb") as fh:
+            fh.write(_pcapng(end, [one, big], 40))
+        assert secrets_of_pcapng(path) == one + b"\n" + big
+        assert secrets_of_pcapng(path, len(one) + 10) == one
+        with open(path, "rb", buffering=0) as fh:
+            stepped = list(tlsdec._secret_blocks(fh, 64))
+            assert stepped == list(tlsdec._secret_blocks(fh)) and len(stepped) == 3 and stepped[0][0] == end
+
 
 def test_decrypt_never_raises(pki):
     rnd = random.Random(11)
@@ -766,19 +901,17 @@ def test_decrypt_never_raises(pki):
                     s[at:at] = bytes(rnd.randrange(256) for _ in range(rnd.randrange(1, 20)))
                 else:
                     s[at:at + 2] = rnd.choice((b"\xff\xff", b"\x00\x00", b"\x40\x00"))
-            r = tlsdec._decrypt(bytes(streams[0]), bytes(streams[1]), keys, order, 8 << 20, rnd.random() < 0.5)       # the inner one: nothing is caught
+            r = tlsdec._decrypt(bytes(streams[0]), bytes(streams[1]), keys, order, 8 << 20, rnd.random() < 0.5)
             assert isinstance(r.why, str) and isinstance(r.chunks, list) and len(r.data) == 2 and (r.ok or r.why)
             assert sum(len(d) for _, d in r.chunks) == len(r.data[0]) + len(r.data[1])
             ran += 1
             good += r.ok
     assert ran == 3500 and 0 < good < ran
-    for _ in range(300):                                      # and plain noise
+    for _ in range(300):
         a, b = (bytes(rnd.randrange(256) for _ in range(rnd.randrange(300))) for _ in range(2))
         assert not tlsdec._decrypt(b"\x16\x03\x01" + a, b"\x16\x03\x03" + b, cases[0][2], None, 8 << 20, False).ok
-    assert not decrypt(c2s, s2c, keys, order=[(7, 3), None, (0, "x"), 5]).why        # an order that makes no sense is no reason to fail
+    assert not decrypt(c2s, s2c, keys, order=[(7, 3), None, (0, "x"), 5]).why
 
-
-# ---- through a capture, and against tshark --------------------------------------------------------------------
 
 def capture(peer, path, port=443):
     from tests.synth import CaptureWriter
@@ -806,13 +939,13 @@ def test_through_a_capture(pki, tmp_path):
         t = extract.read(s, reader, flows[0])
         r = decrypt(t.data[0], t.data[1], KeyLog.load(pki["log"]), [(side, len(chunk)) for side, chunk in t.chunks])
         assert r.ok and not r.why and r.chunks == peer.said and r.sni == "example.test"
-        assert decrypt(t.data[0], t.data[1], KeyLog.load(pki["log"]), t.chunks).chunks == peer.said           # the chunks themselves do as well
+        assert decrypt(t.data[0], t.data[1], KeyLog.load(pki["log"]), t.chunks).chunks == peer.said
 
 
 def _tshark(path, log):
     got = subprocess.run([TSHARK, "-r", str(path), "-o", "tls.keylog_file:%s" % log, "-q", "-z", "follow,tls,raw,0"], capture_output=True, text=True)
     out = [bytearray(), bytearray()]
-    first = 0                                                 # which of us tshark calls node 0
+    first = 0
     for line in got.stdout.splitlines():
         text = line.strip()
         if line.startswith("Node 0:"):
@@ -827,7 +960,7 @@ def test_tshark_reads_the_same(pki, tmp_path):
     cases = [("1.3", connect(pki).talk(), KeyLog.load(pki["log"]), pki["log"])]
     for name in ("ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-CHACHA20-POLY1305", "AES256-SHA256"):
         cases.append((name, connect(pki, ciphers=name, hi=ssl.TLSVersion.TLSv1_2).talk(), KeyLog.load(pki["log"]), pki["log"]))
-    f = Fake13(0x1303)                                        # written by hand: tshark must make the same of it
+    f = Fake13(0x1303)
     f.server_flight(split=40)
     f.client_finished()
     f.seal(0, "CLIENT_TRAFFIC_SECRET_0", 23, b"question one", pad=9)
@@ -839,7 +972,7 @@ def test_tshark_reads_the_same(pki, tmp_path):
     log = tmp_path / "fake.log"
     log.write_text("\n".join("%s %s %s" % (label, f.random.hex(), secret.hex()) for label, secret in f.secrets.items()) + "\n")
     cases.append(("by hand", f, f.log(), str(log)))
-    for accepted in (True, False):                            # 0-RTT data, taken by the server or not
+    for accepted in (True, False):
         f = Fake13(0x1301, early=True, seed=2 + accepted)
         f.seal(0, "CLIENT_EARLY_TRAFFIC_SECRET", 23, b"GET /early HTTP/1.1\r\n\r\n")
         f.server_flight(early=accepted)
@@ -864,12 +997,10 @@ def test_tshark_reads_the_same(pki, tmp_path):
         assert ours.ok and ours.data == theirs, name
 
 
-# ---- HTTP/2 in the plaintext ------------------------------------------------------------------------------------
-
 def test_hpack_tables_and_the_examples_of_the_rfc():
     lengths = tlsdec._HUFF_LENGTHS
     assert sorted(sym for _, syms in lengths for sym in syms) == list(range(257))
-    assert sum(len(syms) * 2 ** (30 - bits) for bits, syms in lengths) == 2 ** 30         # a complete code
+    assert sum(len(syms) * 2 ** (30 - bits) for bits, syms in lengths) == 2 ** 30
     code = {sym: (bits, value) for (bits, value), sym in tlsdec._HUFF.items()}
     for sym, want in ((ord("0"), (5, 0)), (ord("a"), (5, 3)), (ord(" "), (6, 0x14)), (ord(":"), (7, 0x5C)), (ord("&"), (8, 0xF8)), (ord("!"), (10, 0x3F8)),
                       (0, (13, 0x1FF8)), (ord("\\"), (19, 0x7FFF0)), (128, (20, 0xFFFE6)), (1, (23, 0x7FFFD8)), (255, (26, 0x3FFFFEE)),
@@ -882,9 +1013,9 @@ def test_hpack_tables_and_the_examples_of_the_rfc():
                       ("9d29ad171863c78f0b97c8e9ae82ae43d3", b"https://www.example.com")):
         assert tlsdec._unhuff(H(raw)) == text
     get = [(":method", "GET"), (":scheme", "http"), (":path", "/"), (":authority", "www.example.com")]
-    for blocks in (("828684410f7777772e6578616d706c652e636f6d", "828684be58086e6f2d6361636865",                 # RFC 7541, C.3: plain strings
+    for blocks in (("828684410f7777772e6578616d706c652e636f6d", "828684be58086e6f2d6361636865",
                     "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"),
-                   ("828684418cf1e3c2e5f23a6ba0ab90f4ff", "828684be5886a8eb10649cbf",                             # C.4: the same, Huffman coded
+                   ("828684418cf1e3c2e5f23a6ba0ab90f4ff", "828684be5886a8eb10649cbf",
                     "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")):
         hp = tlsdec._Hpack()
         assert hp.decode(H(blocks[0])) == get
@@ -892,7 +1023,7 @@ def test_hpack_tables_and_the_examples_of_the_rfc():
         assert hp.decode(H(blocks[2])) == [(":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "www.example.com"),
                                            ("custom-key", "custom-value")]
         assert hp.table == [("custom-key", "custom-value"), ("cache-control", "no-cache"), (":authority", "www.example.com")] and hp.size == 164
-    hp = tlsdec._Hpack()                                      # C.6: a table of 256 bytes, entries pushed out
+    hp = tlsdec._Hpack()
     hp.limit = 256
     first = [(":status", "302"), ("cache-control", "private"), ("date", "Mon, 21 Oct 2013 20:13:21 GMT"), ("location", "https://www.example.com")]
     assert hp.decode(H("488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3")) == first
@@ -902,7 +1033,7 @@ def test_hpack_tables_and_the_examples_of_the_rfc():
             tlsdec._Hpack().decode(H(bad))
 
 
-H2_CLIENT = H(  # what curl 8.12 sent to nghttpd 1.57 inside TLS: a GET, a POST with a body, a GET of what is not there
+H2_CLIENT = H(
     "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a000012040000000000000300000064000400010000000200000000000004080000000000"
     "3e7f00010000350105000000018287418b089d5c0b8170dc6db6c40f857a8cafd1075d23ad649509602b8353032a2f2a609041a48071902267ed44ce"
     "5a4b0483b3af0000000401000000000000340104000000038387c1048e60d5485f2bce9a68ff253d94c01fc0bf0f0d0232325f981d75d0620d263d4c"
@@ -932,7 +1063,6 @@ def test_http2_as_real_peers_spoke_it():
     assert (three["stream"], three["method"], three["path"], three["status"]) == (5, "GET", "/missing", 404)
     assert ("x-long", "v" * 60) in three["request_headers"] and three["response_body"].startswith(b"<html><head><title>404 Not Found")
     assert len(three["response_body"]) == 148 and ("content-length", "148") in three["response_headers"]
-    # cut anywhere, damaged anywhere: what could be read, and never an exception
     for cut in range(0, len(H2_SERVER), 9):
         got = h2_messages(H2_CLIENT, H2_SERVER[:cut])
         assert [m["path"] for m in got] == ["/index.html", "/index.html?form=1", "/missing"] and all(m["status"] in (0, 200, 404) for m in got)
@@ -963,15 +1093,15 @@ def _field(name, value):
 def test_http2_frames_of_every_kind():
     block = _field(b":method", b"PUT") + _field(b":scheme", b"https") + _field(b":authority", b"example.test") + _field(b":path", b"/upload") + _field(b"x-a", b"1")
     c2s = tlsdec._H2_PREFACE + _frame(4, 0, 0, b"")
-    c2s += _frame(1, 0x28, 1, b"\x03" + b"\x80\x00\x00\x00\xff" + block[:20] + b"\x00\x00\x00")       # padded, with a priority, to be continued
+    c2s += _frame(1, 0x28, 1, b"\x03" + b"\x80\x00\x00\x00\xff" + block[:20] + b"\x00\x00\x00")
     c2s += _frame(9, 0, 1, block[20:40]) + _frame(9, 0x04, 1, block[40:])
     c2s += _frame(0, 0x08, 1, b"\x02" + b"first " + b"\x00\x00") + _frame(6, 0, 0, bytes(8)) + _frame(0, 0x01, 1, b"second")
     s2c = _frame(4, 0, 0, b"") + _frame(4, 1, 0, b"")
-    s2c += _frame(1, 0x04, 1, _field(b":status", b"103") + _field(b"link", b"</style.css>"))                 # an early hint, then the answer
+    s2c += _frame(1, 0x04, 1, _field(b":status", b"103") + _field(b"link", b"</style.css>"))
     s2c += _frame(5, 0x04, 1, (2).to_bytes(4, "big") + _field(b":method", b"GET") + _field(b":path", b"/pushed") + _field(b":authority", b"example.test"))
     s2c += _frame(1, 0x04, 1, _field(b":status", b"201") + _field(b"content-type", b"text/plain"))
     s2c += _frame(0, 0, 1, b"stored") + _frame(8, 0, 0, bytes(4))
-    s2c += _frame(1, 0x05, 1, _field(b"x-checksum", b"abc"))                                                  # trailers
+    s2c += _frame(1, 0x05, 1, _field(b"x-checksum", b"abc"))
     s2c += _frame(1, 0x04, 2, b"\x88") + _frame(0, 0x01, 2, b"pushed body")
     s2c += _frame(3, 0, 5, bytes(4)) + _frame(7, 0, 0, bytes(8))
     one, two = h2_messages(c2s, s2c)
@@ -979,8 +1109,8 @@ def test_http2_frames_of_every_kind():
     assert one["request_headers"][-1] == ("x-a", "1") and one["request_body"] == b"first second" and one["response_body"] == b"stored"
     assert one["response_headers"] == [(":status", "201"), ("content-type", "text/plain"), ("x-checksum", "abc")]
     assert (two["stream"], two["method"], two["path"], two["status"], two["response_body"]) == (2, "GET", "/pushed", 200, b"pushed body")
-    assert h2_messages(c2s, s2c, limit=10)[0]["response_body"] == b""                       # bodies stop at the limit
-    assert h2_messages(c2s[:len(tlsdec._H2_PREFACE) + 9 + 40], s2c)[0]["method"] == ""        # the request's headers never came whole
+    assert h2_messages(c2s, s2c, limit=10)[0]["response_body"] == b""
+    assert h2_messages(c2s[:len(tlsdec._H2_PREFACE) + 9 + 40], s2c)[0]["method"] == ""
 
 
 class Relay:

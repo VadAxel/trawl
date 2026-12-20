@@ -15,11 +15,15 @@ LOGIN = 0x100
  BGP, TNS, PPTP, STRATUM, NETBIOS, MDNS, LLMNR, NBNS, NTP, DHCP, SNMP, QUIC, STUN, DTLS, WIREGUARD, OPENVPN,
  IKE, TFTP, SYSLOG, SSDP, RADIUS, NETFLOW) = range(55)
 
+HANDS_OVER = frozenset((SMTP, FTP, POP3, IMAP, RDP, MYSQL, POSTGRES, LDAP, IRC, SOCKS, XMPP))
 _SMTP_PORTS = (25, 465, 587, 2525)
 _FTP_PORTS = (21, 2121)
 _LDAP_OPS = (0x42, 0x4A, 0x60, 0x61, 0x63, 0x64, 0x65, 0x66, 0x68, 0x77, 0x78)
 _KRB = (0x6A, 0x6B, 0x6C, 0x6D, 0x7E)
 _NETFLOW_PORTS = (2055, 4739, 6343, 9995, 9996)
+_RADIUS_PORTS = (1645, 1646, 1812, 1813, 3799)
+_OPENVPN_RESETS = (0x38, 0x40, 0x50)
+_MONGO_MAX = 48000000
 
 
 def _u16(b, p):
@@ -78,13 +82,143 @@ def _request_line(b):
     return NONE
 
 
+def _dns(b, m, n):
+    """A DNS message of n bytes by its content: sane flags, 1 to 4 questions, a first name up to type and class."""
+    if m < 17:
+        return False
+    flags = _u16(b, 2)
+    op = flags & 0x7800
+    qd = _u16(b, 4)
+    if flags & 0x0040 or flags & 0x000F > 10 or (op and op != 0x2000 and op != 0x2800) or not 1 <= qd <= 4:
+        return False
+    if not flags & 0x8000:
+        if flags & 0x028F:
+            return False
+        if not op and (flags & 0x0400 or _u16(b, 6) or _u16(b, 8) or _u16(b, 10) > 2):
+            return False
+    p = 12
+    while b[p]:
+        ln = b[p]
+        if ln > 63 or p + ln > 265 or p + ln + 6 > m or not all(0x21 <= x <= 0x7E for x in b[p + 1:p + 1 + ln]):
+            return False
+        p += ln + 1
+    if not _u16(b, p + 1) or _u16(b, p + 3) not in (1, 3, 255):
+        return False
+    records = _u16(b, 6) + _u16(b, 8) + _u16(b, 10)
+    need = p + 5 * qd + 11 * records
+    return n == need if qd == 1 and not records else n >= need
+
+
+def _within(b, m, q, stop):
+    """The BER element at q ends at or before stop."""
+    h, ln = _ber(b[q:], m - q)
+    return h > 0 and q + h + ln <= stop
+
+
+def _mongo_goes_on(b, m):
+    """An OP_MSG or OP_QUERY header of a message that is longer than its first segment."""
+    size = _u32le(b, 0)
+    if m < 25 or size > _MONGO_MAX:
+        return False
+    op = _u32le(b, 12)
+    if op == 2013:
+        return _u32le(b, 16) & 0xFFFEFFFC == 0 and b[20] == 0 and 5 <= _u32le(b, 21) <= size - 21
+    return op == 2004 and _u32le(b, 16) < 256 and 97 <= b[20] | 0x20 <= 122
+
+
+def _replay_stamp(b, p):
+    """OpenVPN's replay protection at p: a packet id from 1 to 255, then a time between 2004 and 2038."""
+    return b[p] == 0 and b[p + 1] == 0 and b[p + 2] == 0 and b[p + 3] != 0 and 0x40 <= b[p + 4] < 0x80
+
+
+def _openvpn_reset(b, m, n):
+    """An OpenVPN hard reset of n bytes by its fields: plain, with tls-auth or with tls-crypt."""
+    if m < 14:
+        return False
+    c = b[0]
+    if c == 0x50:
+        return n > 54 and _replay_stamp(b, 9)
+    if n > m:
+        return False
+    if c == 0x38:
+        plain = 14
+        tail = not any(b[n - 5:n])
+    else:
+        plain = 26
+        tail = n >= 26 and b[n - 17] == 1 and not any(b[n - 16:n - 12]) and not any(b[n - 4:n])
+    if n == plain:
+        return tail
+    if tail and n - plain - 8 in (20, 32, 64) and _replay_stamp(b, n - plain + 1):
+        return True
+    return n == plain + 40 and _replay_stamp(b, 9)
+
+
+def _radius(b, m, n):
+    """RADIUS attributes that end with the packet: 0 no, 1 yes, 2 yes and one of them names the NAS."""
+    p = 20
+    got = 1
+    while p < n:
+        if p + 2 > m:
+            return got if n > m else 0
+        t = b[p]
+        if t == 0 or b[p + 1] < 2:
+            return 0
+        if t == 4 or t == 32 or t == 95:
+            got = 2
+        p += b[p + 1]
+    return got if p == n else 0
+
+
+def _varint(b, m, p):
+    """QUIC variable-length integer at p -> (value, position after it), or (-1, p) past the head."""
+    if p >= m or p + (1 << (b[p] >> 6)) > m:
+        return -1, p
+    v = b[p] & 0x3F
+    for x in b[p + 1:p + (1 << (b[p] >> 6))]:
+        v = (v << 8) | x
+    return v, p + (1 << (b[p] >> 6))
+
+
+def _long_again(b, m, p):
+    """Another long header of the same QUIC version begins at p."""
+    return p + 5 <= m and b[p] & 0x80 != 0 and b[p + 1:p + 5] == b[1:5]
+
+
+def _quic_long(b, m, n, kind):
+    """A QUIC long header (0 Initial, 1 0-RTT, 2 Handshake, 3 Retry) whose lengths fit the datagram."""
+    p = 6 + b[5]
+    if p >= m or b[p] > 20:
+        return False
+    p += 1 + b[p]
+    if kind == 3:
+        return n >= p + 16
+    if kind == 0:
+        token, p = _varint(b, m, p)
+        if token < 0:
+            return n > m
+        p += token
+    ln, p = _varint(b, m, p)
+    if ln < 0:
+        return n > m
+    end = p + ln
+    return ln >= 20 and end <= n and (kind != 0 or n >= 1200 or end == n or _long_again(b, m, end))
+
+
+def _irc_server(b):
+    """An IRC server line: ':host NOTICE ...' or ':host 001 ...'."""
+    part = _line(b).split(b" ", 2)
+    if len(part) < 3 or len(part[0]) < 2:
+        return False
+    word = part[1]
+    return word == b"NOTICE" or (len(word) == 3 and word.isdigit())
+
+
 def tcp(b, n, sp, dp):
     m = len(b)
     if m < 3:
         return NONE
     c = b[0]
 
-    # ---- text ---------------------------------------------------------------------------------
     if b.startswith(b"220 ") or b.startswith(b"220-"):
         line = _line(b).lower()
         if b"ftp" in line:
@@ -97,7 +231,11 @@ def tcp(b, n, sp, dp):
             return SMTP
         return NONE
     if b.startswith(b"+OK"):
-        return POP3
+        if sp == 110 or dp == 110:
+            return POP3
+        if sp == 6379 or dp == 6379:
+            return REDIS
+        return POP3 if m > 4 and b[3] == 0x20 else NONE
     if b.startswith(b"* OK") or b.startswith(b"* PREAUTH") or b.startswith(b"* BYE"):
         return IMAP
     if 65 <= c <= 90 or 97 <= c <= 122:
@@ -106,9 +244,13 @@ def tcp(b, n, sp, dp):
             return SMTP
         if up.startswith(b"USER "):
             line = _line(b)
-            if b" * :" in line or b" 0 :" in line:
+            if b" :" in line or sum(1 for word in line.split(b" ") if word) >= 5:
                 return IRC
             return POP3 if sp == 110 or dp == 110 else FTP
+        if up.startswith(b"PASS "):
+            lines = b.upper()
+            if b"\nNICK " in lines or b"\nUSER " in lines:
+                return IRC
         if up.startswith(b"AUTH TLS") or up.startswith(b"AUTH SSL") or up.startswith(b"FEAT\r") \
                 or up.startswith(b"SYST\r"):
             return FTP
@@ -127,6 +269,8 @@ def tcp(b, n, sp, dp):
             return X11
         if c == 0x42 and m >= 12 and b[1] == 0 and b[2] == 0 and b[3] == 11:
             return X11
+    if c == 0x3A and _irc_server(b):
+        return IRC
     if b.startswith(b"@RSYNCD:"):
         return RSYNC
     if b.startswith(b"\x13BitTorrent protocol"):
@@ -141,7 +285,8 @@ def tcp(b, n, sp, dp):
     if c == 0x7B and (b'"mining.' in b or (b'"method"' in b and b'"login"' in b)):
         return STRATUM
 
-    # ---- binary -------------------------------------------------------------------------------
+    if m >= 19 and not n - 16 < _u16(b, 0) < n - 2 and _dns(b[2:], m - 2, _u16(b, 0)):
+        return DNS
     if c == 0xFF and 0xFB <= b[1] <= 0xFE and b[2] < 0x40:
         return TELNET
     if 0x14 <= c <= 0x17 and m >= 5 and b[1] == 3 and b[2] <= 4 and 0 < _u16(b, 3) <= 0x4800:
@@ -164,13 +309,13 @@ def tcp(b, n, sp, dp):
         return MSSQL
     if c == 0x30:
         h, ln = _ber(b, m)
-        if h and h + ln == n and m >= h + 3 and b[h] == 2 and 1 <= b[h + 1] <= 4:
+        if h and h + ln >= n and m >= h + 3 and b[h] == 2 and 1 <= b[h + 1] <= 4:
             q = h + 2 + b[h + 1]
-            if q < m and b[q] in _LDAP_OPS:
+            if q < m and b[q] in _LDAP_OPS and (h + ln == n or _within(b, m, q, h + ln)):
                 return LDAP | (LOGIN if b[q] == 0x60 and _simple_bind(b, m, q) else 0)
-    if m >= 6 and b[4] in _KRB and _u32(b, 0) == n - 4:
+    if m >= 6 and b[4] in _KRB and _u32(b, 0) >= n - 4:
         h, ln = _ber(b[4:], m - 4)
-        if h and h + ln == n - 4 and m > 4 + h and b[4 + h] == 0x30:
+        if h and h + ln == _u32(b, 0) and m > 4 + h and b[4 + h] == 0x30:
             return KERBEROS
     if c == 5 and m >= 16 and b[1] <= 1 and b[2] in (0, 2, 11, 12, 14, 15) and b[4] == 0x10 and b[5] == 0 \
             and b[6] == 0 and b[7] == 0 and 16 <= (b[8] | (b[9] << 8)) <= n:
@@ -186,7 +331,8 @@ def tcp(b, n, sp, dp):
             return MQTT | (LOGIN if b[q + 7] & 0x40 else 0)
         if m >= q + 12 and b[q] == 0 and b[q + 1] == 6 and b[q + 2:q + 8] == b"MQIsdp":
             return MQTT | (LOGIN if b[q + 9] & 0x40 else 0)
-    if m >= 16 and _u32le(b, 0) == n and _u32le(b, 12) in (1, 2004, 2010, 2011, 2012, 2013):
+    if m >= 16 and _u32le(b, 0) >= n and _u32le(b, 12) in (1, 2004, 2010, 2011, 2012, 2013) \
+            and (_u32le(b, 0) == n or _mongo_goes_on(b, m)):
         return MONGODB
     if m >= 28 and c & 0x80 and (_u32(b, 0) & 0x7FFFFFFF) == n - 4 and _u32(b, 8) == 0 and _u32(b, 12) == 2 \
             and 100000 <= _u32(b, 16) <= 100400:
@@ -198,7 +344,8 @@ def tcp(b, n, sp, dp):
         return TNS
     if m >= 12 and _u16(b, 0) == n and _u32(b, 4) == 0x1A2B3C4D:
         return PPTP
-    if n >= 16 and _u16(b, 0) == n - 2 and b[2] in (0x38, 0x40, 0x50):
+    if n >= 16 and _u16(b, 0) == n - 2 and b[2] in _OPENVPN_RESETS \
+            and (sp == 1194 or dp == 1194 or _openvpn_reset(b[2:], m - 2, n - 2)):
         return OPENVPN
     return NONE
 
@@ -222,13 +369,18 @@ def udp(b, n, sp, dp):
     if m < 4:
         return NONE
     c = b[0]
+    if _dns(b, m, n):
+        return DNS
     if n >= 240 and m >= 240 and (c == 1 or c == 2) and b[1] == 1 and b[2] == 6 and b[236:240] == b"\x63\x82\x53\x63":
         return DHCP
     if m >= 8 and n >= 20 and c & 0xC0 == 0 and _u32(b, 4) == 0x2112A442 and _u16(b, 2) == n - 20:
         return STUN
     if c & 0xC0 == 0xC0 and m >= 6 and b[5] <= 20:
         v = _u32(b, 1)
-        if v == 1 or v == 0x6B3343CF or v >> 8 == 0xFF0000 or v & 0xFFFFFF00 == 0x51303000 or v & 0xFFFFFFF0 == 0xFACEB000:
+        if v == 1 or v == 0x6B3343CF:
+            if _quic_long(b, m, n, ((c >> 4) + (0 if v == 1 else 3)) & 3):
+                return QUIC
+        elif v >> 8 == 0xFF0000 or v & 0xFFFFFF00 == 0x51303000 or v & 0xFFFFFFF0 == 0xFACEB000:
             return QUIC
     if m >= 13 and c & 0x09 == 0x09 and c & 0x80 == 0 and b[9] == 0x51 and b[10] == 0x30 and 48 <= b[11] <= 57 \
             and 48 <= b[12] <= 57:
@@ -241,7 +393,7 @@ def udp(b, n, sp, dp):
         return WIREGUARD
     if (n == 48 or ((sp == 123 or dp == 123) and n >= 48)) and 1 <= (c >> 3) & 7 <= 4 and 1 <= c & 7 <= 5 \
             and (sp == 123 or dp == 123 or (b[1] <= 16 and b[2] <= 17 and (b[3] == 0 or b[3] >= 0xE0))):
-        return NTP                                           # away from its port: stratum, poll and precision too
+        return NTP
     if c == 0x30:
         h, ln = _ber(b, m)
         if h and h + ln == n and m >= h + 4 and b[h] == 2 and b[h + 1] == 1 and b[h + 2] in (0, 1, 3) \
@@ -262,14 +414,16 @@ def udp(b, n, sp, dp):
         o = 4 if (sp == 4500 or dp == 4500) and _u32(b, 0) == 0 and m >= 32 else 0
         if (b[o + 17] == 0x10 or b[o + 17] == 0x20) and _u32(b, o + 24) == n - o:
             return IKE
-    if c in (0x38, 0x40, 0x50) and (n in (14, 26, 42, 54, 66, 86, 98) or sp == 1194 or dp == 1194):
+    if c in _OPENVPN_RESETS and (sp == 1194 or dp == 1194 or _openvpn_reset(b, m, n)):
         return OPENVPN
     if c == 0 and (b[1] == 1 or b[1] == 2) and 6 <= n <= m and b[n - 1] == 0:
         low = b[:n].lower()
         if low.endswith(b"\x00octet\x00") or low.endswith(b"\x00netascii\x00") or b"\x00octet\x00" in low:
             return TFTP
     if n >= 20 and c in (1, 2, 3, 4, 5, 11, 12, 13) and _u16(b, 2) == n and n <= 4096:
-        return RADIUS
+        got = _radius(b, m, n)
+        if got and (sp in _RADIUS_PORTS or dp in _RADIUS_PORTS or (got == 2 and (c == 1 or c == 4))):
+            return RADIUS
     if c in _KRB:
         h, ln = _ber(b, m)
         if h and h + ln == n and n >= 20 and m > h and b[h] == 0x30:

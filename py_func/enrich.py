@@ -1,13 +1,4 @@
-"""Address enrichment: country lookup and blocklist.
-
-Replaces the old ``dns.py``.  The big differences:
-
-* the GeoIP database and the blocklist are loaded **once** (the old code
-  re-opened both for every node, and re-read 244k lines per node);
-* the blocklist check is a set lookup, and it actually works (the old loop
-  overwrote its own result, so only the last line of the file could match);
-* the MaxMind DB reader is built in, so ``geoip2`` is no longer required.
-"""
+"""Country of an address from a MaxMind DB file read by a built-in reader, and membership in an address blocklist."""
 
 from __future__ import annotations
 
@@ -15,17 +6,12 @@ import ipaddress
 import os
 import socket
 import struct
-import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 DATABASE_DIR = os.path.join(_HERE, "..", "database")
 DEFAULT_GEO_DB = os.path.join(DATABASE_DIR, "db.mmdb")
 DEFAULT_BLOCKLIST = os.path.join(DATABASE_DIR, "badip.txt")
 
-
-# ---------------------------------------------------------------------------
-# MaxMind DB (.mmdb) reader
-# ---------------------------------------------------------------------------
 
 class MMDBError(Exception):
     pass
@@ -55,21 +41,13 @@ class MMDBReader:
         self._data_start = self._tree_size + 16
         self._cache = {}
         self._v4_start = 0
-        if self.ip_version == 6:                 # IPv4 lives under ::/96
+        if self.ip_version == 6:
             node = 0
             for _ in range(96):
                 if node >= self.node_count:
                     break
                 node = self._read_node(node, 0)
             self._v4_start = node
-
-    @property
-    def build_time(self):
-        return self.metadata.get("build_epoch")
-
-    @property
-    def description(self):
-        return self.metadata.get("database_type", "")
 
     def _read_node(self, node, bit):
         buf = self._buf
@@ -92,7 +70,7 @@ class MMDBReader:
         ctrl = buf[pos]
         pos += 1
         kind = ctrl >> 5
-        if kind == 1:                            # pointer
+        if kind == 1:
             ss = (ctrl >> 3) & 3
             v = ctrl & 7
             if ss == 0:
@@ -181,11 +159,6 @@ class GeoIP:
         self.reader = MMDBReader(path)
         self._cache = {}
 
-    @property
-    def age_days(self):
-        built = self.reader.build_time
-        return None if not built else max(0.0, (time.time() - built) / 86400.0)
-
     def country(self, packed):
         """Return ``(iso_code, english_name)`` or ``(None, None)``."""
         hit = self._cache.get(packed)
@@ -202,10 +175,6 @@ class GeoIP:
             self._cache[packed] = res
         return res
 
-
-# ---------------------------------------------------------------------------
-# blocklist
-# ---------------------------------------------------------------------------
 
 class Blocklist:
     """A set of known-bad addresses (one per line; ``#`` comments allowed)."""

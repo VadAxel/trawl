@@ -6,8 +6,6 @@ A local workbench for packet captures. trawl reads a pcap or pcapng file, recons
 them as a sortable, filterable table with a traffic map, a timeline, packet decoding, pattern search and content
 extraction. It runs on the Python standard library alone; an optional Rust core makes scanning roughly twenty times faster.
 
-Everything is processed on your own machine. Nothing is uploaded.
-
 ![trawl showing a capture: map on the left, streams in the table, one stream opened below](images/screenshot.png)
 
 ## Contents
@@ -39,9 +37,8 @@ python trawl.py capture.pcap
 ```
 
 The interface opens in the browser. Without an argument, trawl starts with a file dialog. A capture can also be
-dropped anywhere on the page; two dropped together are opened for comparison. (The browser hands over the file, not
-its path, so a dropped capture is copied into the cache folder and removed again when it is no longer shown. For
-very large captures, open by path.)
+dropped anywhere on the page; two dropped together are opened for comparison. A dropped capture is copied into the
+cache folder, so open very large ones by path.
 
 Build the Rust core once for large captures:
 
@@ -56,8 +53,9 @@ docker build -t trawl .
 docker run --rm -p 127.0.0.1:8080:8080 -v "$PWD:/data:ro" trawl
 ```
 
-Supported input: pcap and pcapng, also compressed (`.gz`, `.bz2`, `.xz`). Scans are cached in `~/.cache/trawl`
-(`--clear-cache` removes them).
+Supported input: pcap and pcapng, also compressed (`.gz`, `.bz2`, `.xz`); a damaged compressed file is read up to
+the damage. Other files are refused with their type named (snoop, NetMon, zip and others) and how to convert or unpack
+them. Scans are cached in `~/.cache/trawl`, or in the folder `TRAWL_CACHE` names (`--clear-cache` removes them).
 
 ## How it works
 
@@ -68,7 +66,7 @@ trawl is a Python application with one optional helper written in Rust.
 1. **Scan.** The capture is read once, packet by packet. Link layers and tunnels are peeled off, each packet is
    assigned to its stream, and the stream's counters, names, protocol and fingerprints are collected.
 2. **Scan folder.** The result is one small file per column, plus an index of where every packet sits in the
-   capture. It is cached, so opening the same capture again takes no time.
+   capture. It is cached.
 3. **Session.** Python loads the columns and adds what needs lookup tables: countries, known bad addresses, service
    names and the lenses. A filter is compiled into an expression over the columns.
 4. **On demand.** Packets are only read again when a stream is opened: the index says where they are, and just those
@@ -77,9 +75,8 @@ trawl is a Python application with one optional helper written in Rust.
 5. **Page and MCP.** Both ask the same local server.
 
 The Rust part, `trawl-core`, is a single program without dependencies that Python starts for the heavy passes: the
-scan, pattern search, the comparison digest, and the lens pass over the streams. It is not linked into Python; the two exchange files. The same passes exist
-in Python and write identical bytes, which is the fallback when the core is not built and what the tests compare it
-against.
+scan, pattern search, the comparison digest and the lens pass. The same passes exist in Python and are used when the
+core is not built.
 
 ## Capabilities
 
@@ -89,19 +86,24 @@ against.
 - Damaged files are read past the damage; a truncated last packet is kept.
 - Tunnels are opened and the inner traffic is shown: GRE, ERSPAN, VXLAN, VXLAN-GPE, Geneve, GTP-U, IP-in-IP, 6in4,
   4in6, Teredo, L2TPv2, PPTP, EtherIP, CAPWAP, MPLS, MPLS-over-UDP, PPPoE, PBB, AH. The tunnel is a column and a filter;
-  the same inner addresses under different tunnel ids (VXLAN or Geneve VNI, GRE key) are kept apart.
+  the same inner addresses under different tunnel ids (VXLAN or Geneve VNI, GRE key) or VLANs are kept apart. A
+  conversation whose two directions carry different tags is one stream.
 - IP fragments are counted with their stream and put together again when the stream is read.
-- Link types: Ethernet, 802.11 (with Radiotap), Linux cooked v1/v2, raw IP, loopback.
+- Link types: Ethernet, 802.11 (with Radiotap), Linux cooked v1/v2, raw IP, loopback, PPP, Cisco HDLC, FDDI,
+  IP over InfiniBand, pflog, NFLOG, PKTAP, OpenBSD enc, Solaris ipnet, netANALYZER. Packets of other link types are
+  counted in a warning.
 
 **Streams**
 
 - One row per stream: a connection in both directions, listed from the side that opened it (the sender of the SYN;
   without one, the side that is not on a known server port). `conversations` folds repeated connections between the
-  same client and server port into one row.
+  same client and server port into one row. A SYN after 120 s of silence, or on a stream that ended or carried data,
+  starts a new row; UDP and other traffic start one after 120 s of silence.
 - Protocols are identified from the payload rather than the port (more than 50, among them TLS, HTTP, SSH, DNS, SMTP,
   FTP, SMB, RDP, QUIC, WireGuard, Kerberos, LDAP, MQTT, SIP).
 - Names from SNI, HTTP Host, DNS, mDNS, LLMNR, NBNS and DHCP. For QUIC (versions 1 and 2) the name and the
-  fingerprints are read from the Initial packets, whose protection can be removed without keys.
+  fingerprints are read from the Initial packets. A stream without a name of its own takes the one a DNS answer or
+  the pcapng gave its server.
 - Fingerprints: JA3, JA3S, JA4, JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, HASSH and HASSH server.
 - Country and flag of external addresses; check against a list of known bad addresses and bad fingerprints.
 
@@ -112,7 +114,7 @@ against.
 - A filter language over every column, with `and`, `or`, `not` and parentheses.
 - Pattern search in packet contents: text, hex, bits, base64 and regular expressions, including matches that run
   across the packets of a TCP stream.
-- Grouping by client, server, name, service, port, country, protocol, fingerprint and more.
+- Grouping by client, server, name, domain, service, port, country, protocol, fingerprint and more.
 
 **Looking closer**
 
@@ -147,9 +149,6 @@ to enlarge or restore it.
 - Click a node on the map to filter on that host. Larger nodes carried more data.
 - `noise` hides broadcast and discovery traffic.
 
-Extracting items for a large filter asks before it starts and can be stopped. A search of a large capture runs in
-the background and shows how far it is.
-
 ## Filter language
 
 Terms separated by spaces must all match. `or`, `not` (or a leading `-`) and parentheses are available.
@@ -163,19 +162,34 @@ ip:10.0.0.0/8 port:443,80 name:google tls<1.3 bytes>1MB -is:noise
 | --- | --- |
 | `ip:` `client:` `server:` | Address, CIDR range or `*` pattern |
 | `port:` `dport:` `sport:` | Either port, server port, client port. Lists `443,80`, ranges `8000-8100`, comparisons `port>1023` |
-| `name:` | SNI, HTTP host or DNS name. `name:google` contains, `name:=example.com` exact, `name:*.example.com` |
+| `name:` | The stream's own name or the one DNS gave its server. `name:google` contains, `name:=example.com` exact, `name:*.example.com` |
+| `sni:` `host:` | The name the stream itself carries |
+| `domain:` | Registered domain of the name: `domain:example.com` |
 | `app:` `svc:` `proto:` | Identified protocol, service label, transport |
-| `cc:` | Country code |
+| `cc:` | Country code of either end |
 | `tls:` | TLS version: `tls:1.2`, `tls<1.3` |
 | `ja3:` `ja3s:` `ja4:` `ja4s:` `ja4h:` `ja4x:` `ja4t:` `ja4ts:` `ja4ssh:` `hassh:` `hasshs:` `fp:` | Fingerprints; `fp:` matches any of them |
-| `bytes` `up` `down` `pkts` `dur` `period` | Numeric: `bytes>1MB`, `dur>10m`, `period>30s` |
-| `t` | Time: `t>120` (seconds into the capture), `t:10:00-10:05` |
+| `bytes` `up` `down` `pkts` `dur` `period` `retr` | Numeric: `bytes>1MB`, `dur>10m`, `period>30s`, `retr>0` (segments sent again or never seen) |
+| `end:` | How a TCP stream ended: `open` `closed` `reset` `refused` `unanswered` |
+| `t` | Time: `t>120` (seconds into the capture), `t:10:00-10:05`; clock times are local unless a zone follows: `t>10:00Z`, `t<10:00+01:00` |
 | `tun:` `tid:` `vlan:` | Tunnel type or tunnel endpoint, tunnel id (`tid:5001`), VLAN id |
-| `stream:` | Stream numbers (the first column) |
-| `is:` | `noise` `rare` `beacon` `rarefp` `thin` `scan` `syn` `bad` `badfp` `internal` `external` `offport` `login` `selfsigned` `damaged` `tunnel` `frag` `upload` `dnstun` `icmptun` |
+| `stream:` | Stream numbers (the first column): `stream:12,15`, `stream:0-3` |
+| `is:` | `lead` `noise` `rare` `beacon` `rarefp` `thin` `scan` `syn` `bad` `badfp` `internal` `external` `inbound` `offport` `login` `selfsigned` `damaged` `tunnel` `frag` `upload` `dnstun` `icmptun` `guess` `fanout` |
 | `find:` `text:` `hex:` `bits:` `b64:` `re:` | Packet contents, see below |
 
 Values with spaces or parentheses go in double quotes.
+
+| Flag | Marks |
+| --- | --- |
+| `lead` | One of `login` `upload` `scan` `dnstun` `icmptun` `selfsigned` `bad` `badfp` `guess` `fanout`, or a pair: `beacon` and `rare`, `thin` and `rare`, `offport` and `external` |
+| `beacon` | Seven or more connections from one client to one name or server and port at a steady interval, shared by at most two clients; not NTP on 123 |
+| `rare` | An outside server that at most two clients reach, by address and by name; not DNS on 53 or NTP on 123 |
+| `scan` | Unanswered connections of one client: 50 host and port pairs, 40 ports of one host, or one port on 25 hosts |
+| `login` | Credentials in the clear, also Telnet password prompts, HTTP Basic and form posts with a password field |
+| `dnstun` | 20 or more long names under one domain, carrying 24 B each on average |
+| `external` `inbound` | The server is outside; an outside client reaches an inside server |
+| `guess` | 20 sessions of one client to one login service of a server within 5 minutes |
+| `fanout` | One client to three or more inside hosts on remote-admin ports (SSH, Telnet, SMB, RDP, VNC, WinRM) |
 
 ## Pattern search
 
@@ -191,11 +205,11 @@ surroundings; opening a hit jumps to the packet with the bytes highlighted.
 | `hex:"de [2-4] ef"` | Two to four bytes of anything in between |
 | `hex:"\|16 03\|GET\|0d 0a\|"` | Hex and text mixed |
 | `bits:"1101xxxx 10101101"` | Bit by bit, `x` for either |
-| `b64:secret` | The text as it appears inside base64, at any alignment |
+| `b64:secret` | The text as it appears inside base64, at any alignment, not across a line break |
 | `re:"/pass(word)?=\w+/i"` | Regular expression over the bytes of a packet |
 
-The whole captured frame is searched, headers included. Results are cached next to the scan. Expressions with
-backreferences or lookbehind are searched by Python rather than the Rust core, which takes longer.
+The whole captured frame is searched, headers included. Expressions with backreferences or lookbehind are slower;
+they stop with `took too long` after 30 s plus 1 s per 20,000 packets.
 
 ## Comparing two captures
 
@@ -216,12 +230,11 @@ Selecting a row filters on it. The capture switch in the header applies the same
 With a key log (the file browsers and many tools write when `SSLKEYLOGFILE` is set), TLS sessions are opened:
 
 - the stream tab shows what was said inside TLS, with a switch back to the raw bytes;
-- items are read from the inside: HTTP/1 and HTTP/2 requests and files, mail, logins; TLS 1.3 certificates, which
-  travel encrypted, appear as well;
+- items are read from the inside: HTTP/1 and HTTP/2 requests and files, mail, logins and TLS 1.3 certificates;
 - a protocol that switches to TLS on the way (STARTTLS in SMTP, IMAP, POP3) is read through.
 
 Give the key log with `--keylog FILE`, pick it in the open dialog, or drop it on the page. Keys embedded in a pcapng
-(as Wireshark writes them) are used without asking. Supported: TLS 1.0 to 1.3 with AES-GCM, ChaCha20-Poly1305 and
+(as Wireshark writes them) are used automatically. Supported: TLS 1.0 to 1.3 with AES-GCM, ChaCha20-Poly1305 and
 AES-CBC suites. Decryption happens per stream when it is opened; pattern search does not look inside TLS.
 
 ## Use from an LLM (MCP)
@@ -255,11 +268,11 @@ For Claude Code: `claude mcp add trawl -- python /path/to/trawl.py --mcp`
 | `timeline` | Bytes over time |
 | `hits` | Packets where a search term matched, with context |
 | `packets` `packet` `stream` | Packet list, decode of one frame, payload of a stream |
-| `items` `find_items` | Extracted items of one stream, or across a filter |
+| `items` `find_items` | Extracted items of one stream, or across a filter; `find_items` is continued by passing `next` back as `after` |
 | `shared` | What two open captures have in common |
 
-All tools are read-only. Capture contents are passed to the model as data; the server's instructions tell the model
-not to act on text found in them.
+All tools are read-only. Frames are numbered from 1, as in Wireshark. Times of day in filters are UTC. `packets`,
+`stream` and `items` give `why`, the reasons behind the stream's flags; `flows` too when one stream matches.
 
 ## Command line
 
@@ -268,15 +281,14 @@ not to act on text found in them.
 | `--port N` `--host ADDR` | Where to listen (default: a free port on 127.0.0.1) |
 | `--no-browser` | Do not open the browser |
 | `--engine auto\|rust\|python` | Scanning engine |
-| `--max-flows N` | Upper limit on tracked streams |
+| `--max-flows N` | Upper limit on tracked streams (default 4,000,000 with the core, 1,000,000 without); packets beyond it go to one `flow limit` row and a warning |
 | `--dir PATH` | Folder the file dialog starts in |
 | `--keylog FILE` | TLS key log to decrypt sessions with |
 | `--mcp` | Run as an MCP server |
 | `--export FILE` `--filter Q` | Write what the filter matches and exit: packets as `.pcap`, streams as `.csv` or `.json` |
 | `--build` | Build the Rust core |
 | `--clear-cache` | Delete cached scans |
-
-The web interface listens on localhost only and requires the token contained in the URL it prints.
+| `--version` | Print the version |
 
 Tests: `python -m pytest tests`
 
@@ -287,7 +299,7 @@ Tests: `python -m pytest tests`
 - Pattern search and comparison see IP fragments as they lie in the capture, not the reassembled datagram.
 - Regular expressions are applied per packet; a match across packets requires a `text:` or `hex:` term and segments
   captured in order.
-- Extraction reads what the capture holds; lost segments are reported, not guessed.
+- Lost segments are reported as gaps, not reconstructed.
 
 ## Data sources and licences
 
@@ -299,7 +311,6 @@ Tests: `python -m pytest tests`
 
 trawl itself is released under the MIT licence, see [LICENSE](LICENSE).
 
-trawl is an independent project. Thanks to [Wireshark](https://www.wireshark.org), whose `tshark` served as a
-reference when validating the decoders.
+Thanks to [Wireshark](https://www.wireshark.org), whose `tshark` served as a reference when validating the decoders.
 
 [Releases](../../releases)

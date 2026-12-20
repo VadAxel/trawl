@@ -9,40 +9,259 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
-from . import compare, decode, engine, export, extract, tlsdec
+from . import compare, decode, engine, engine_py, export, extract, tlsdec
 from .engine_py import Cancelled, CaptureError
 from .search import FilterError, Pending
-from .session import open_session
+from .session import FLAGS, open_session
 from .store import Store
 
 _WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 _TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
           ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}
-_CAPTURE = re.compile(r"\.(pcap|pcapng|cap|dmp)\d*(\.|$)|\.(gz|bz2|xz|zst)$", re.I)     # also trace.pcap.1, x.pcap0
-_KEYLOG = re.compile(r"key.?log|sslkey|\.keys$", re.I)                                    # names a TLS key log tends to have
+_CAPTURE = re.compile(r"\.(pcap|pcapng|cap|dmp)\d*(\.|$)|\.(gz|bz2|xz|zst)$", re.I)
+_KEYLOG = re.compile(r"key.?log|sslkey|\.keys$", re.I)
 _KEYLINE = re.compile(rb"^(CLIENT_RANDOM|(CLIENT|SERVER)_(EARLY_|HANDSHAKE_)?TRAFFIC_SECRET(_\d)?|(EARLY_)?EXPORTER_SECRET)"
                       rb" [0-9a-fA-F]{64} [0-9a-fA-F]{32,}\s*$", re.M)
-KEYLOG_BYTES = 256 << 20       # the most of a key log that is read
-WIDE_PACKETS = 300_000         # a capture-wide extraction bigger than this asks first
+KEYLOG_BYTES = 256 << 20
+WIDE_PACKETS = 300_000
 WIDE_FLOWS = 20_000
 WIDE_ROWS = 200_000
-RAW_BYTES = 1 << 28            # the most of one stream that is put back together for saving
-DROP_SPARE = 64 << 20          # disk space that must be left after a dropped capture is copied
+MAPS_KEPT = 8
+ITEMS_KEPT = 6
+ITEMS_KEPT_BYTES = 128 << 20
+RAW_BYTES = 1 << 28
+DROP_SPARE = 64 << 20
 _WIDE_SORT = {"kind": 0, "item": 1, "detail": 2, "time": 4, "client": 5, "server": 6}
+IDLE_SECONDS = 30
+STRANGERS = 32
+REFUSED_SECONDS = 0.5
+REFUSED_BYTES = 1 << 20
+_GENERAL = ("status", "ls", "open", "close", "cancel", "room", "help")
+_FORBIDDEN = b'{"error":"forbidden"}'
+_HOST = re.compile(r"(\[[0-9a-f:.]+\]|[^\s:@/\[\]]+)(:\d{1,5})?")
+_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+           "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+
+_FINGERPRINT_HELP = (
+    ("ja3", "TLS client fingerprint, JA3"),
+    ("ja3s", "TLS server fingerprint, JA3S"),
+    ("ja4", "TLS client fingerprint: ja4:t13d1516h2_* or ja4:=<all of it>"),
+    ("ja4s", "TLS server fingerprint, JA4S"),
+    ("ja4h", "HTTP client fingerprint"),
+    ("ja4x", "certificate fingerprint"),
+    ("ja4t", "TCP fingerprint of the client"),
+    ("ja4ts", "TCP fingerprint of the server"),
+    ("ja4ssh", "SSH traffic fingerprint"),
+    ("hassh", "SSH client fingerprint"),
+    ("hasshs", "SSH server fingerprint"),
+)
+HELP_KEYS = (
+    ("ip", "either address; a network or a pattern: ip:192.168.1.5 ip:10.0.0.0/8 ip:10.1.*"),
+    ("client", "address of the side that opened the stream: client:10.1.1.1 (also src:)"),
+    ("server", "address of the other side: server:8.8.8.8 (also dst:)"),
+    ("port", "either port: port:443,80 port:8000-8100; port>1023 looks at either port too"),
+    ("dport", "server port: dport:443"),
+    ("sport", "client port: sport:50000 (also cport:)"),
+    ("name", "a stream's own name or the one DNS gave its server: name:google contains, name:=www.google.com exact, "
+             "name:*.example.com"),
+    ("domain", "registered domain of the name: domain:example.com"),
+    ("sni", "the name the stream itself carries: sni:example.com (also host:)"),
+    ("app", "protocol recognised in the bytes: app:tls,http"),
+    ("svc", "service label, a name as the list shows it: svc:HTTPS"),
+    ("proto", "transport: proto:tcp proto:udp proto:icmp or a number"),
+    ("cc", "country of either end: cc:SE,DE"),
+    ("tls", "TLS version: tls:1.2 tls<1.3"),
+) + _FINGERPRINT_HELP + (
+    ("fp", "any fingerprint: fp:<value>"),
+    ("bytes", "bytes both ways: bytes>1MB"),
+    ("up", "bytes from the client: up>10k"),
+    ("down", "bytes from the server: down<500"),
+    ("pkts", "packets: pkts>=100"),
+    ("dur", "duration: dur>10m"),
+    ("retr", "segments sent again or never seen: retr>0"),
+    ("end", "how a TCP stream ended: end:refused (open closed reset refused unanswered)"),
+    ("period", "interval of a beacon: period>30s"),
+    ("t", "time: t>120 (seconds into the capture) t:10:00-10:05; a zone may follow: t>10:00Z t<10:00+01:00 "
+          "(also time:)"),
+    ("stream", "row numbers and ranges of them: stream:12,15 stream:0-3 (also flow:)"),
+    ("is", "a flag: is:beacon -is:noise"),
+    ("tun", "tunnel type or endpoint: tun:vxlan tun:gre tun:192.0.2.1"),
+    ("tid", "VNI or GRE key: tid:5001"),
+    ("vlan", "VLAN id: vlan:10"),
+    ("shape", "streams of one shape; the value comes from the shared list"),
+    ("sim", "streams that begin alike; the value comes from the shared list"),
+    ("find", 'text in any case, also as UTF-16, and as bytes if it reads as hex: find:"login failed"'),
+    ("text", 'text in any case, also as UTF-16: text:"User-Agent" text:=Exact; C escapes: text:"\\r\\n\\r\\n" '
+             'text:"\\x00\\x01"'),
+    ("hex", 'bytes: hex:deadbeef hex:"de ad ?? ef" hex:"de [2-4] ef" hex:"|16 03|GET|0d 0a|"'),
+    ("bits", 'bit by bit, x for either: bits:"1101xxxx 10101101"'),
+    ("b64", "the text inside base64, not across a line break: b64:secret"),
+    ("re", 'regular expression over one packet: re:"/pass(word)?=\\w+/i"'),
+)
+_FLAG_HELP = {
+    "lead": "worth a look first: one strong flag, or two weak ones that fit together",
+    "noise": "broadcast, multicast and discovery chatter",
+    "rare": "an outside server at most two clients reach",
+    "beacon": "connections at a steady interval",
+    "rarefp": "a fingerprint one client only has",
+    "thin": "long and slow: ten minutes or more, a trickle of bytes",
+    "scan": "unanswered connections to many hosts or ports",
+    "syn": "a TCP connection nobody answered",
+    "bad": "an address on the list of known bad ones",
+    "badfp": "a fingerprint on the list of known bad ones",
+    "internal": "inside to inside",
+    "external": "to an outside address",
+    "inbound": "from an outside address to an inside one",
+    "offport": "a protocol on a port that is not its own",
+    "login": "carries a login",
+    "selfsigned": "a self-signed certificate",
+    "damaged": "packets that are cut or broken",
+    "tunnel": "inside a tunnel",
+    "upload": "far more sent out than came back",
+    "dnstun": "many different names under one domain",
+    "icmptun": "ICMP that carries data",
+    "frag": "IP fragments",
+    "guess": "many sessions to one login service in a short time",
+    "fanout": "one client to several hosts on remote-admin ports",
+}
+HELP_FLAGS = tuple((flag, _FLAG_HELP.get(flag, "")) for flag in FLAGS)
+HELP_GROUPS = (
+    ("client", "client address"),
+    ("server", "server address"),
+    ("name", "SNI, HTTP host or DNS name"),
+    ("domain", "registered domain of the name"),
+    ("svc", "service label"),
+    ("port", "server port"),
+    ("cc", "country, of either end"),
+    ("proto", "transport"),
+    ("app", "protocol"),
+    ("tls", "TLS version"),
+    ("tun", "tunnel"),
+    ("tid", "VNI or GRE key"),
+    ("vlan", "VLAN id"),
+) + tuple((key, line.split(":")[0]) for key, line in _FINGERPRINT_HELP)
+
+
+class Changed(FilterError):
+    """A request named a capture that is not open any more."""
+
+    def __init__(self, cap):
+        super().__init__("capture changed")
+        self.cap = cap
+
+
+def regular(path):
+    """Open a file for reading only if it is a regular one: a pipe or a device is never waited for."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _disposition(name):
+    """The header that has a file saved under its name; letters outside ASCII go in the form made for them."""
+    plain = name.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return 'attachment; filename="%s"' % plain + ("" if plain == name else "; filename*=UTF-8''" + quote(name, safe=""))
+
+
+def _is_capture(head):
+    """Do these first bytes of a file start a capture, packed or not?"""
+    return head[:2] in engine._PACKED or head[:4] == engine._NG or head[:4] in engine_py._MAGICS or b"\0" in head[:4096]
 
 
 class File:
     """Bytes the page saves instead of showing."""
 
     def __init__(self, name, data=b"", chunks=None):
-        self.name, self.data, self.chunks = name, data, chunks      # chunks: an iterator, sent as it is made
+        self.name, self.data, self.chunks = name, data, chunks
+
+
+def wide_items(session, reader, flow):
+    """Items of one session for a capture-wide list; a cut read is said, its sizes are partial, its hashes left out."""
+    try:
+        items, t = extract.items(session, reader, flow)
+    except Exception:
+        return []
+    out = [dict(it, n=n) for n, it in enumerate(items) if it["kind"] != "note"]
+    if not t.cut:
+        return out
+    out = [_partial(it) if "data" in it else it for it in out]
+    return out + [extract.item("note", "only the first %s were read" % extract.size(t.bytes))]
+
+
+def _partial(it):
+    return dict(it, partial=True, info=("%s (partial)" % it["info"]).strip(),
+                fields=[f for f in it["fields"] if f[0] not in ("sha256", "md5")])
+
+
+def _held(found):
+    """Bytes the items of a stream keep in memory: what was read of it and what was cut out of that."""
+    items, talk = found
+    return talk.bytes + sum(len(it["data"]) for it in items if "data" in it)
+
+
+def _outgrown(kept):
+    """The oldest streams of the items cache that no longer fit: too many, or too many bytes."""
+    keys = list(kept)
+    room, stay = ITEMS_KEPT_BYTES, 0
+    for key in reversed(keys[-ITEMS_KEPT:]):
+        room -= _held(kept[key])
+        if stay and room < 0:
+            break
+        stay += 1
+    return keys[:len(keys) - stay]
+
+
+class Map:
+    """The map of one capture: drawn one at a time outside the query lock; of those waiting only the newest is drawn."""
+
+    def __init__(self):
+        self.turn = threading.Condition()
+        self.drawing = False
+        self.asked = 0
+        self.wanted = None
+        self.kept = {}
+
+    def get(self, key, draw):
+        """draw(stop) -> the map, or None once stop() says that another map is wanted now."""
+        with self.turn:
+            self.asked += 1
+            mine = self.asked
+            self.wanted = key
+            self.turn.notify_all()
+            while self.drawing and mine == self.asked and key not in self.kept:
+                self.turn.wait()
+            if key in self.kept:
+                return self.kept[key]
+            if mine != self.asked:
+                raise FilterError("map replaced")
+            self.drawing = True
+        got = None
+        try:
+            got = draw(lambda: self.wanted != key)
+        finally:
+            with self.turn:
+                self.drawing = False
+                if got is not None:
+                    if len(self.kept) >= MAPS_KEPT:
+                        self.kept.pop(next(iter(self.kept)))
+                    self.kept[key] = got
+                self.turn.notify_all()
+        if got is None:
+            raise FilterError("map replaced")
+        return got
 
 
 class Wide:
@@ -52,6 +271,7 @@ class Wide:
         self.q, self.ids = q, ids
         self.state = "run"
         self.done = 0
+        self.cut = False
         self.rows = []
         self.sorted = {}
         self.stop = threading.Event()
@@ -61,50 +281,52 @@ class Wide:
     def _run(self, session, reader):
         s = session.store
         for i in self.ids:
-            if self.stop.is_set() or len(self.rows) >= WIDE_ROWS:
+            if self.stop.is_set():
                 break
-            try:
-                items, _ = extract.items(session, reader, i, extract.WIDE_CAP)
-            except Exception:                                # one unreadable session must not end the run
-                items = []
+            if len(self.rows) >= WIDE_ROWS:
+                self.cut = True
+                break
             a, b = session.ip_text[s.a[i]], session.ip_text[s.b[i]]
-            for it in items:
-                if it["kind"] != "note":
-                    self.rows.append([it["kind"], it["text"], it["info"], i, s.t0[i], a, b,
-                                      len(it["data"]) if "data" in it else 0])
+            for it in wide_items(session, reader, i):
+                self.rows.append([it["kind"], it["text"], it["info"], i, s.t0[i], a, b,
+                                  len(it["data"]) if "data" in it else 0,
+                                  it.get("n", -1) if "data" in it or it.get("ref") is not None else -1])
             self.done += 1
         self.state = "done"
 
-    def page(self, sort, desc, offset, limit):
-        key = (sort, desc)
+    def page(self, sort, desc, offset, limit, kind=""):
+        """-> (rows of the kind, those of one page); a kind after a minus sign is left out instead."""
+        key = (sort, desc, kind)
         rows = self.sorted.get(key)
         if rows is None:
             col = _WIDE_SORT.get(sort, 4)
-            rows = sorted(self.rows, key=lambda r: (r[col].lower() if isinstance(r[col], str) else r[col], r[4]),
-                          reverse=desc)
+            without, name = kind.startswith("-"), kind.lstrip("-")
+            rows = sorted((r for r in self.rows if not name or (r[0] == name) != without),
+                          key=lambda r: (r[col].lower() if isinstance(r[col], str) else r[col], r[4]), reverse=desc)
             self.sorted = {key: rows}
-        return rows[offset:offset + limit]
+        return len(rows), rows[offset:offset + limit]
 
 
 class App:
-    def __init__(self, engine_name="auto", max_flows=None, root=None):
+    def __init__(self, engine_name="auto", max_flows=None, root=None, tz="local"):
         self.token = secrets.token_urlsafe(18)
         self.engine = engine_name
         self.max_flows = max_flows
-        self.root = root                      # default folder of the open dialog
+        self.tz = tz
+        self.root = root
         self.lock = threading.Lock()
         self.state = "idle"
         self.error = ""
         self.progress = {}
-        self.slots = [None, None]             # the capture, and the one it is compared with
-        self.loads = 0                        # captures opened so far: the page reloads its view when it changes
-        self.next = None                      # asked for while another one was loading
+        self.slots = [None, None]
+        self.loads = 0
+        self.next = None
         self.cancel = threading.Event()
         self.worker = None
-        self.cache = {}                       # flow -> its items, the last few
+        self.cache = {}
         self.shared = None
-        self.drops = set()                    # captures that were dropped on the page: copies of ours, deleted when done
-        self.keylog = b""                     # TLS key log lines given so far: offered to every capture that is opened
+        self.drops = set()
+        self.keylog = b""
 
     @property
     def session(self):
@@ -113,7 +335,7 @@ class App:
     def open(self, path, slot=0):
         path = os.path.abspath(os.path.expanduser(path))
         with self.lock:
-            if self.state == "loading":                      # stop that one, this one is next
+            if self.state == "loading":
                 self.next = (path, slot)
                 self.cancel.set()
                 return
@@ -126,16 +348,17 @@ class App:
 
     @staticmethod
     def is_keylog(path):
-        """Does the file hold TLS keys (the NSS key log format) rather than packets?"""
+        """Does the file hold TLS keys (the NSS key log format) rather than packets?  A capture never does."""
         try:
-            with open(path, "rb") as fh:
-                return bool(_KEYLINE.search(fh.read(1 << 16)))
+            with regular(path) as fh:
+                head = fh.read(1 << 16)
         except OSError:
             return False
+        return not _is_capture(head) and bool(_KEYLINE.search(head))
 
     def add_keys(self, path):
         """Take the TLS keys of a key log file.  -> how many sessions the open capture now has keys for."""
-        with open(path, "rb") as fh:
+        with regular(path) as fh:
             text = fh.read(KEYLOG_BYTES)
         with self.lock:
             self.keylog += text if text.endswith(b"\n") else text + b"\n"
@@ -143,6 +366,7 @@ class App:
             for s in self.slots:
                 if s is not None:
                     s.keys.add(text)
+                    self._drop_wide(s)
             return len(self.session.keys) if self.session is not None else 0
 
     @staticmethod
@@ -171,8 +395,14 @@ class App:
         """Stop what runs in the background for a session that is going away."""
         if s is not None:
             s.searcher.stop()
-            if getattr(s, "wide", None) is not None:
-                s.wide.stop.set()
+            self._drop_wide(s)
+
+    @staticmethod
+    def _drop_wide(s):
+        """The capture-wide list of a session is no longer true: stop it, the next request reads again."""
+        if getattr(s, "wide", None) is not None:
+            s.wide.stop.set()
+            s.wide = None
 
     def _load(self, path, slot=0):
         def progress(stage, done, total, packets):
@@ -184,21 +414,22 @@ class App:
             self.progress = dict(self.progress, stage="index")
             try:
                 store = Store(folder)
-            except (OSError, ValueError, KeyError):          # a cached scan that lost a piece: scan again
+            except (OSError, ValueError, KeyError):
                 shutil.rmtree(folder, ignore_errors=True)
                 folder, plain = engine.prepare(path, progress, self.cancel.is_set, self.engine, self.max_flows)
                 self.progress = dict(self.progress, stage="index")
                 store = Store(folder)
-            session = open_session(store, path)
+            session = open_session(store, path, self.tz)
             session.reader = decode.PacketReader(plain, store.meta)
             session.capture = plain
             session.wide = None
-            session.keys = tlsdec.KeyLog(tlsdec.secrets_of_pcapng(plain))      # keys the capture carries itself
+            session.map = Map()
+            session.cap = secrets.token_hex(4)
+            session.keys = tlsdec.KeyLog(tlsdec.secrets_of_pcapng(plain))
             session.keys.add(self.keylog)
             if self.cancel.is_set():
                 raise Cancelled()
             with self.lock:
-                # the old session keeps its reader until the last request that uses it is done
                 old = self.slots[slot]
                 self._drop(old)
                 self.cache, self.shared = {}, None
@@ -210,9 +441,9 @@ class App:
             pass
         except (CaptureError, OSError) as exc:
             error = str(exc)
-        except Exception as exc:                             # never stay on the progress screen
+        except Exception as exc:
             error = "%s: %s" % (type(exc).__name__, exc)
-        self._forget(path)                                   # a dropped copy that did not become the capture on screen
+        self._forget(path)
         with self.lock:
             nxt, self.next = self.next, None
             if nxt is None:
@@ -226,9 +457,19 @@ class App:
         out = {"state": self.state, "error": self.error, "progress": self.progress, "loads": self.loads,
                "core": bool(engine.core_path()), "root": self.root or os.path.expanduser("~")}
         if self.session is not None:
-            out["summary"] = dict(self.session.summary(), keys=len(self.session.keys))
-            out["other"] = dict(self.slots[1].summary(), keys=len(self.slots[1].keys)) if self.slots[1] is not None else None
+            out["summary"], out["other"] = (None if s is None else dict(s.summary(), keys=len(s.keys), cap=s.cap)
+                                            for s in self.slots)
         return out
+
+    def _asked(self, a):
+        """The capture a request is about: 0 or 1 for a slot, or the id of the capture it expects there."""
+        want = a.get("cap", "0")
+        found = [s for n, s in enumerate(self.slots) if want == str(n) or (s is not None and s.cap == want)]
+        if not found:
+            raise Changed(self.session.cap if self.session is not None else "")
+        if found[0] is None:
+            raise FilterError("no capture open")
+        return found[0]
 
     def ls(self, folder):
         folder = os.path.abspath(os.path.expanduser(folder or self.root or "~"))
@@ -243,7 +484,7 @@ class App:
                 try:
                     if os.path.isdir(full):
                         entries.append({"name": name, "dir": True})
-                    elif _CAPTURE.search(name) or _KEYLOG.search(name):
+                    elif (_CAPTURE.search(name) or _KEYLOG.search(name)) and os.path.isfile(full):
                         entries.append({"name": name, "dir": False, "size": os.path.getsize(full)})
                 except OSError:
                     continue
@@ -253,6 +494,16 @@ class App:
 
     def api(self, name, a):
         """One query.  ``a`` maps parameter names to strings."""
+        return self.answer(name, a)[1]
+
+    def answer(self, name, a):
+        """One query.  -> (the id of the capture it is about or "", the answer)"""
+        if name in _GENERAL:
+            return "", self._answer(name, a, None)
+        s = self._asked(a)
+        return s.cap, self._answer(name, a, s)
+
+    def _answer(self, name, a, s):
         def num(key, default):
             try:
                 return int(a.get(key, default))
@@ -265,11 +516,11 @@ class App:
             return self.ls(a.get("dir", ""))
         if name == "open":
             path = os.path.abspath(os.path.expanduser(a.get("path", "")))
-            if self.is_keylog(path):                         # not a capture: the keys to the one that is open
+            if self.is_keylog(path):
                 return {"ok": True, "keys": self.add_keys(path)}
             self.open(path, 1 if a.get("slot") == "1" and self.session is not None else 0)
             return {"ok": True}
-        if name == "close":                                  # the capture that was opened to compare with
+        if name == "close":
             with self.lock:
                 gone = self.slots[1]
                 self._drop(gone)
@@ -281,14 +532,16 @@ class App:
         if name == "cancel":
             with self.lock:
                 self.next = None
+                searching = [one.searcher for one in self.slots if one is not None]
             self.cancel.set()
+            for searcher in searching:
+                searcher.stop()
             return {"ok": True}
-        if name == "room":                                   # asked before a dropped capture is sent
+        if name == "help":
+            return {"keys": HELP_KEYS, "flags": HELP_FLAGS, "groups": HELP_GROUPS}
+        if name == "room":
             self.room(num("size", 0))
             return {"ok": True}
-        s = self.slots[1 if a.get("cap") == "1" else 0]
-        if s is None:
-            raise FilterError("no capture open")
         reader = s.reader
         q = a.get("q", "")
         desc = a.get("desc", "1") != "0"
@@ -301,18 +554,16 @@ class App:
             with self.lock:
                 return s.groups(q, a.get("by", "server"), a.get("sort", "bytes"), desc, offset, limit)
         if name == "graph":
-            with self.lock:
-                return s.graph(q, max(1, min(400, num("nodes", 40))))
+            nodes = max(1, min(400, num("nodes", 40)))
+            return s.map.get((" ".join(q.split()), nodes), lambda stop: s.graph(q, nodes, stop))
         if name == "timeline":
-            with self.lock:
-                return s.timeline(q, max(10, min(2000, num("bins", 600))))
+            return s.timeline(q, max(10, min(2000, num("bins", 600))))
         if name == "totals":
-            with self.lock:
-                return s.totals(q)
+            return s.totals(q)
         if name == "packets":
             flow = self._flow(s, num("flow", -1))
             out = decode.packet_rows(s, reader, flow, offset, limit, self._marks(s, q, flow))
-            if num("frame", -1) >= 0:                        # where in the flow that frame is
+            if num("frame", -1) >= 0:
                 out["at"] = bisect.bisect_left(s.store.frames(flow), num("frame", -1))
             return out
         if name == "packet":
@@ -326,6 +577,8 @@ class App:
             with self.lock:
                 got = s.hits(q, offset, limit)
             got["rows"] = decode.hit_rows(s, reader, got["rows"])
+            if not got.get("warning"):
+                got.pop("warning", None)
             return got
         if name == "shared":
             a_, b_ = self.slots
@@ -343,17 +596,19 @@ class App:
                 return s.conversations(q, a.get("sort", "bytes"), desc, offset, limit)
         if name == "export":
             return self._export(s, a, q, desc)
-        if name == "raw":                                    # what one side of a stream sent, as a file
+        if name == "raw":
             flow = self._flow(s, num("flow", -1))
             side = 1 if a.get("side") == "1" else 0
             t = extract.read(s, reader, flow, RAW_BYTES)
-            if a.get("raw") != "1":                          # as the stream tab shows it: decrypted where the keys fit
+            if a.get("raw") != "1":
                 t = extract.clear(s, reader, flow, RAW_BYTES, t)[0]
             return File("stream-%d-%s.bin" % (flow, "server" if side else "client"), bytes(t.data[side]))
         if name == "stream":
             return decode.stream(s, reader, self._flow(s, num("flow", -1)), raw=a.get("raw") == "1")
         if name == "flow":
             return {"row": s.row(self._flow(s, num("id", -1)))}
+        if name == "evidence":
+            return s.evidence(self._flow(s, num("stream", -1), "stream"))
         if name == "items":
             got, t = self._items(s, self._flow(s, num("flow", -1)))
             return {"items": [{"kind": it["kind"], "text": it["text"], "info": it["info"], "fields": it["fields"],
@@ -367,10 +622,11 @@ class App:
                 raise FilterError("no such item")
             return File(got[n].get("name") or "item", extract.payload(s, reader, got[n]))
         if name == "wide":
-            return self._wide(s, q, a.get("go") == "1", a.get("sort", "time"), desc, offset, limit)
+            return self._wide(s, q, a.get("go") == "1", a.get("sort", "time"), desc, offset, limit, a.get("kind", ""))
         if name == "wide_cancel":
-            if s.wide is not None:
-                s.wide.stop.set()
+            w = s.wide
+            if w is not None:
+                w.stop.set()
             return {"ok": True}
         raise FilterError("unknown call")
 
@@ -417,12 +673,13 @@ class App:
         if got is None:
             got = extract.items(s, s.reader, flow)
             with self.lock:
-                if len(self.cache) >= 6:
-                    self.cache.pop(next(iter(self.cache)))
+                self.cache.pop(key, None)
                 self.cache[key] = got
+                for old in _outgrown(self.cache):
+                    del self.cache[old]
         return got
 
-    def _wide(self, s, q, go, sort, desc, offset, limit):
+    def _wide(self, s, q, go, sort, desc, offset, limit, kind=""):
         q = " ".join(q.split())
         w = s.wide
         if w is None or w.q != q or (go and w.stop.is_set()):
@@ -436,48 +693,63 @@ class App:
             w = s.wide = Wide(self, s, s.reader, q, ids)
         if w.state == "run":
             return {"state": "run", "done": w.done, "flows": len(w.ids), "total": 0, "rows": []}
-        return {"state": "done", "flows": len(w.ids), "stopped": w.stop.is_set(), "total": len(w.rows),
-                "rows": w.page(sort, desc, offset, limit)}
+        total, rows = w.page(sort, desc, offset, limit, kind)
+        return {"state": "done", "flows": len(w.ids), "stopped": w.stop.is_set() or w.cut, "cut": w.cut,
+                "total": total, "rows": rows}
 
     @staticmethod
-    def _flow(s, i):
+    def _flow(s, i, called="flow"):
         if not 0 <= i < s.n:
-            raise FilterError("no such flow")
+            raise FilterError("no such %s" % called)
         return i
 
 
 def make_handler(app, hosts):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = IDLE_SECONDS
 
         def log_message(self, *args):
             pass
 
-        def _send(self, code, body, ctype="application/json", name=None):
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            if name is not None:                             # never shown, only saved
-                self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
-            self.send_header("Content-Length", str(len(body)))
+        def version_string(self):
+            return "trawl"
+
+        def send_error(self, code, message=None, explain=None):
+            """Also a request too broken to have a version is answered with headers."""
+            self.request_version = self.protocol_version
+            super().send_error(code, message, explain)
+
+        def end_headers(self):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy",
-                             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", _POLICY)
+            super().end_headers()
+
+        def _send(self, code, body, ctype="application/json", name=None, cap=""):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            if name is not None:
+                self.send_header("Content-Disposition", _disposition(name))
+            if cap:
+                self.send_header("X-Trawl-Cap", cap)
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _stream(self, chunks, name):
+        def _stream(self, chunks, name, cap):
             """A file of unknown length, sent piece by piece."""
             try:
-                first = next(chunks, b"")                    # an error before the first byte is still a proper answer
+                first = next(chunks, b"")
             except FilterError as exc:
                 return self._send(400, json.dumps({"error": str(exc)}).encode())
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+            self.send_header("Content-Disposition", _disposition(name))
+            self.send_header("X-Trawl-Cap", cap)
             self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             try:
                 piece = first
@@ -485,28 +757,46 @@ def make_handler(app, hosts):
                     self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
                     piece = next(chunks, b"")
                 self.wfile.write(b"0\r\n\r\n")
-            except (OSError, ValueError, KeyError, IndexError, struct.error):   # cut short: the reader sees a broken file
+            except (OSError, ValueError, KeyError, IndexError, struct.error):
                 self.close_connection = True
 
-        def _handle(self, body=None):
-            try:
-                url = urlparse(self.path)
-            except ValueError:
-                return self._send(400, b'{"error":"bad request"}')
-            host = (self.headers.get("Host") or "").strip().lower()
-            host = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0]
-            if hosts and host not in hosts:                       # blocks DNS rebinding
-                return self._send(403, b'{"error":"forbidden"}')
-            if not url.path.startswith("/api/"):
-                name = "index.html" if url.path in ("/", "") else os.path.basename(url.path)
-                full = os.path.join(_WEB, name)
-                if not os.path.isfile(full):
-                    return self._send(404, b"not found", "text/plain")
-                with open(full, "rb") as fh:
-                    return self._send(200, fh.read(), _TYPES.get(os.path.splitext(name)[1], "application/octet-stream"))
+        def _ours(self):
+            """Is the whole Host header one of this server's names, with a port or without?  Another one is DNS rebinding."""
+            found = _HOST.fullmatch((self.headers.get("Host") or "").strip().lower())
+            return not hosts or (found is not None and found.group(1) in hosts)
+
+        def _trusted(self):
             token = (self.headers.get("X-Trawl") or "").encode("latin-1", "replace")
             if not secrets.compare_digest(token, app.token.encode("ascii")):
-                return self._send(403, b'{"error":"forbidden"}')
+                return False
+            self.server.trust(self.connection)
+            return True
+
+        def _refuse(self):
+            """403 before any of the body is read; what still arrives is thrown away so that the answer gets through."""
+            self.close_connection = True
+            self._send(403, _FORBIDDEN)
+            until, left = time.time() + REFUSED_SECONDS, REFUSED_BYTES
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                while left > 0 and time.time() < until:
+                    self.connection.settimeout(max(0.01, until - time.time()))
+                    piece = self.connection.recv(min(left, 1 << 16))
+                    if not piece:
+                        break
+                    left -= len(piece)
+            except OSError:
+                pass
+
+        def _static(self, path):
+            name = "index.html" if path in ("/", "") else os.path.basename(path)
+            full = os.path.join(_WEB, name)
+            if not os.path.isfile(full):
+                return self._send(404, b"not found", "text/plain")
+            with open(full, "rb") as fh:
+                self._send(200, fh.read(), _TYPES.get(os.path.splitext(name)[1], "application/octet-stream"))
+
+        def _api(self, url, body=None):
             args = {k: v[0] for k, v in parse_qs(url.query).items()}
             if body:
                 try:
@@ -519,53 +809,60 @@ def make_handler(app, hosts):
                 until = time.time() + 900
                 while True:
                     try:
-                        got = app.api(url.path[5:], args)
+                        cap, got = app.answer(url.path[5:], args)
                         break
-                    except Pending as exc:                   # a search of the capture is still running
+                    except Pending as exc:
                         if args.get("wait") != "1" or time.time() > until:
                             return self._send(202, json.dumps({"pending": {
                                 "what": exc.what, "done": exc.done, "total": exc.total}}).encode())
                         time.sleep(0.2)
                 if isinstance(got, File):
                     if got.chunks is not None:
-                        return self._stream(got.chunks, extract.clean_name(got.name))
-                    return self._send(200, got.data, "application/octet-stream", extract.clean_name(got.name))
-                body = json.dumps(got, separators=(",", ":")).encode()
-                self._send(200, body)
+                        return self._stream(got.chunks, extract.clean_name(got.name), cap)
+                    return self._send(200, got.data, "application/octet-stream", extract.clean_name(got.name), cap)
+                self._send(200, json.dumps(got, separators=(",", ":")).encode(), cap=cap)
+            except Changed as exc:
+                self._send(409, json.dumps({"error": str(exc), "cap": exc.cap}).encode())
             except FilterError as exc:
                 self._send(400, json.dumps({"error": str(exc)}).encode())
-            except Exception as exc:                         # the page shows the message
+            except Exception as exc:
                 self._send(500, json.dumps({"error": "%s: %s" % (type(exc).__name__, exc)}).encode())
 
-        def do_GET(self):
-            self._handle()
-
-        def _upload(self):
-            """A capture dropped on the page: its bytes are the body.  Kept in the cache folder, then opened."""
-            self.close_connection = True                     # whatever goes wrong, the rest of the body is not ours to parse
+        def _url(self):
             try:
-                url = urlparse(self.path)
+                return urlparse(self.path)
+            except ValueError:
+                self._send(400, b'{"error":"bad request"}')
+
+        def do_GET(self):
+            url = self._url()
+            if url is None:
+                return
+            if not self._ours():
+                return self._send(403, _FORBIDDEN)
+            if not url.path.startswith("/api/"):
+                return self._static(url.path)
+            if not self._trusted():
+                return self._send(403, _FORBIDDEN)
+            self._api(url)
+
+        def _upload(self, url):
+            """A capture dropped on the page: its bytes are the body.  Kept in the cache folder, then opened."""
+            self.close_connection = True
+            try:
                 args = {k: v[0] for k, v in parse_qs(url.query).items()}
                 size = int(self.headers.get("Content-Length") or "")
             except ValueError:
                 return self._send(411, b'{"error":"no length"}')
-            host = (self.headers.get("Host") or "").strip().lower()
-            host = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0]
-            token = (self.headers.get("X-Trawl") or "").encode("latin-1", "replace")
-            def refuse(code, text):
-                if 0 < size <= 1 << 20:                      # a small body is read, so that the answer is sure to arrive
-                    self.rfile.read(size)
-                self._send(code, json.dumps({"error": text}).encode())
-
-            if (hosts and host not in hosts) or not secrets.compare_digest(token, app.token.encode("ascii")):
-                return refuse(403, "forbidden")
             if size <= 0:
                 return self._send(400, b'{"error":"empty file"}')
             path = None
             try:
                 app.room(size)
             except FilterError as exc:
-                return refuse(400, str(exc))
+                if size <= 1 << 20:
+                    self.rfile.read(size)
+                return self._send(400, json.dumps({"error": str(exc)}).encode())
             try:
                 path = engine.drop_path(extract.clean_name(args.get("name", ""), "capture.pcap"))
                 left = size
@@ -580,7 +877,7 @@ def make_handler(app, hosts):
                 if path is not None:
                     engine.forget(path)
                 return self._send(400, json.dumps({"error": str(exc)}).encode())
-            if app.is_keylog(path):                          # a key log was dropped: its keys, not a capture
+            if app.is_keylog(path):
                 try:
                     known = app.add_keys(path)
                 finally:
@@ -592,22 +889,58 @@ def make_handler(app, hosts):
             self._send(200, b'{"ok":true}')
 
         def do_POST(self):
-            if self.path.split("?", 1)[0] == "/api/upload":
-                return self._upload()
+            if not (self._ours() and self._trusted()):
+                return self._refuse()
+            url = self._url()
+            if url is None:
+                return
+            if url.path == "/api/upload":
+                return self._upload(url)
             try:
                 n = max(0, min(int(self.headers.get("Content-Length") or 0), 1 << 16))
             except ValueError:
                 n = 0
-            self._handle(self.rfile.read(n))
+            body = self.rfile.read(n)
+            if not url.path.startswith("/api/"):
+                return self._static(url.path)
+            self._api(url, body)
 
     return Handler
 
 
 class Server(ThreadingHTTPServer):
+    """Connections that never showed the token are strangers: only so many of them stay open."""
+
     daemon_threads = True
 
+    def __init__(self, *args):
+        self.open = {}
+        self.turn = threading.Lock()
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        with self.turn:
+            self.open[request] = False
+            strangers = [c for c, trusted in self.open.items() if not trusted]
+        for oldest in strangers[:max(0, len(strangers) - STRANGERS)]:
+            try:
+                oldest.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        super().process_request(request, client_address)
+
+    def trust(self, request):
+        with self.turn:
+            if request in self.open:
+                self.open[request] = True
+
+    def shutdown_request(self, request):
+        with self.turn:
+            self.open.pop(request, None)
+        super().shutdown_request(request)
+
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):     # a page that went away is no news
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
             super().handle_error(request, client_address)
 
 
@@ -617,7 +950,7 @@ class Server6(Server):
 
 def serve(app, host="127.0.0.1", port=0):
     """-> (server, url).  Call server.serve_forever()."""
-    allowed = {"127.0.0.1", "localhost", "::1"} if host in ("127.0.0.1", "localhost", "::1") else set()
+    allowed = {"127.0.0.1", "localhost", "[::1]"} if host in ("127.0.0.1", "localhost", "::1") else set()
     server = (Server6 if ":" in host else Server)((host, port), make_handler(app, allowed))
     shown = "127.0.0.1" if host == "0.0.0.0" else "::1" if host == "::" else host
     return server, "http://%s:%d/#%s" % ("[%s]" % shown if ":" in shown else shown, server.server_address[1], app.token)

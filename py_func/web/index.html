@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>trawl</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -17,7 +18,7 @@
     <div id="fbox">
       <span id="terms"></span>
       <input id="q" spellcheck="false" autocomplete="off" aria-label="filter"
-             placeholder='ip:10.0.0.0/8 port:443 name:google ja4:t13d bytes>1MB -is:noise find:"text" hex:"de ad ?? ef" ( a or b )'>
+             placeholder='? for help  ·  ip:10.0.0.0/8 port:443 name:google ja4:t13d bytes>1MB -is:noise find:"text" hex:"de ad ?? ef" ( a or b )'>
     </div>
     <button id="clear" title="clear">&times;</button>
     <button id="noise" class="chip" title="hide broadcast + discovery">noise</button>
@@ -43,7 +44,7 @@
         <div id="colmenu" hidden></div>
       </div>
       <div id="ghead"></div>
-      <div id="gbody"><div class="space"></div><div class="rows"></div></div>
+      <div id="gbody" tabindex="0"><div class="space"></div><div class="rows"></div></div>
       <div id="gmsg" hidden></div>
     </section>
   </div>
@@ -55,6 +56,7 @@
       <span id="dtabs"><button data-v="packets">packets</button><button data-v="stream">stream</button><button data-v="items">items</button></span>
       <button id="dclose">&times;</button>
     </div>
+    <div id="why" hidden></div>
     <div id="dbody">
       <div id="plist"><div class="space"></div><div class="rows"></div></div>
       <div id="ptree"></div>
@@ -79,6 +81,7 @@
   </div>
 </div>
 <div id="ctx" hidden></div>
+<div id="help" hidden></div>
 <div id="tip" hidden></div>
 <script src="app.js"></script>
 </body>

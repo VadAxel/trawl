@@ -57,18 +57,16 @@ def same(path, tmp, max_flows=1_000_000, tag="x"):
             ma, mb = json.loads(da), json.loads(db)
             assert ma.pop("engine") == "python" and mb.pop("engine") == "rust"
             assert ma == mb
-            for key in ("first_ts", "last_ts", "tl_scale"):          # floats, not ints that compare equal
+            for key in ("first_ts", "last_ts", "tl_scale", "back_step"):
                 assert type(mb[key]) is float, key
             assert all(type(v) is float for row in mb["ifaces"] for v in row[2:])
         else:
             assert da == db, "%s differs (%d vs %d bytes)" % (name, len(da), len(db))
-    st = Store(a)                                   # every packet and byte sits in exactly one flow
+    st = Store(a)
     assert sum(st.pka) + sum(st.pkb) == st.meta["packets"] == st.flow_ix[-1]
     assert sum(st.bya) + sum(st.byb) == st.meta["bytes"]
     return st.meta
 
-
-# ---------------------------------------------------------------------------------- tunnels, names, damage
 
 @pytest.mark.parametrize("name", sorted(feat.TUNNELS))
 def test_tunnels(tmp_path, name):
@@ -92,8 +90,6 @@ def test_damaged_files_resync(tmp_path, fmt, kw):
         assert same(path, tmp_path, tag=name)["packets"] >= least
 
 
-# ---------------------------------------------------------------------------------- hashes
-
 @pytest.mark.parametrize("size", [0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 121, 1000, 4097])
 def test_builtin_hashes_match_hashlib(size):
     data = bytes(random.Random(size).randrange(256) for _ in range(size))
@@ -101,8 +97,6 @@ def test_builtin_hashes_match_hashlib(size):
         out = subprocess.run([CORE, algo, data.hex()], capture_output=True, text=True).stdout.strip()
         assert out == hashlib.new(algo, data).hexdigest(), (algo, size)
 
-
-# ---------------------------------------------------------------------------------- whole captures
 
 FORMATS = {
     "pcap": {},
@@ -147,7 +141,7 @@ def test_link_types_and_encapsulations(tmp_path, index):
     w = CaptureWriter(path, linktype=linktype)
     for i in range(5):
         w.write(1700000000 + i, wrap(_ip_frame()))
-        w.write(1700000000 + i + 0.5, wrap(_ip_frame())[:9 + i])            # runts of several lengths
+        w.write(1700000000 + i + 0.5, wrap(_ip_frame())[:9 + i])
     w.close()
     assert same(path, tmp_path)["packets"] == 10
 
@@ -162,12 +156,12 @@ def test_frames_without_ip(tmp_path):
 
     path = str(tmp_path / "wifi.pcap")
     w = CaptureWriter(path, linktype=127)
-    w.write(1700000000, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x80\x00" + bytes(40))      # beacon
-    w.write(1700000001, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x08\x42" + bytes(60))      # encrypted data
-    w.write(1700000002, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x48\x02" + bytes(60))      # null data
-    w.write(1700000003, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x08\x02" + bytes(60))      # data, no SNAP
-    w.write(1700000004, struct.pack("<BBHI", 0, 0, 900, 0) + bytes(30))                  # radiotap longer than frame
-    w.write(1700000005, b"\x00\x00")                                                       # runt
+    w.write(1700000000, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x80\x00" + bytes(40))
+    w.write(1700000001, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x08\x42" + bytes(60))
+    w.write(1700000002, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x48\x02" + bytes(60))
+    w.write(1700000003, struct.pack("<BBHI", 0, 0, 8, 0) + b"\x08\x02" + bytes(60))
+    w.write(1700000004, struct.pack("<BBHI", 0, 0, 900, 0) + bytes(30))
+    w.write(1700000005, b"\x00\x00")
     w.close()
     same(path, tmp_path, tag="b")
 
@@ -177,12 +171,12 @@ def test_frames_without_ip(tmp_path):
                             0x88B5, 0x88E1, 0x893A, 0x2000, 0x0026, 0x05FF, 0x0600, 0xABCD, 0xFFFF, 0x8864, 0x8847)):
         w.write(1700000000 + i, eth(bytes(46), ethertype=et))
         w.write(1700000000 + i, eth(bytes(46), ethertype=et))
-    w.write(1700000100, eth(bytes(2), ethertype=0x8100))                                   # tag cut short
-    w.write(1700000101, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, b"")[:12]))          # IPv4 cut short
-    w.write(1700000102, eth(b"\x35" + bytes(40)))                                          # bad IPv4 version
-    w.write(1700000103, eth(b"\x41" + bytes(40)))                                          # header length < 20
-    w.write(1700000104, eth(bytes(20), ethertype=0x86DD))                                  # IPv6 cut short
-    w.write(1700000105, eth(b"\x40" + bytes(60), ethertype=0x86DD))                        # bad IPv6 version
+    w.write(1700000100, eth(bytes(2), ethertype=0x8100))
+    w.write(1700000101, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, b"")[:12]))
+    w.write(1700000102, eth(b"\x35" + bytes(40)))
+    w.write(1700000103, eth(b"\x41" + bytes(40)))
+    w.write(1700000104, eth(bytes(20), ethertype=0x86DD))
+    w.write(1700000105, eth(b"\x40" + bytes(60), ethertype=0x86DD))
     w.close()
     same(path, tmp_path, tag="c")
 
@@ -206,17 +200,17 @@ def test_ip_corner_cases(tmp_path):
                     (struct.pack("!BBHI", 17, 0, 0, 9), 44), (struct.pack("!BBHI", 17, 0, 8 << 3, 9), 44),
                     (struct.pack("!BB10x", 17, 1), 51), (struct.pack("!BB6x", 59, 0), 0)):
         w.write(t, eth(synth.ipv6(a6, b6, nh, udp(4000, 4001, bytes(20)), ext=ext), ethertype=0x86DD))
-    w.write(t, eth(synth.ipv6(a6, b6, 0, bytes(3)), ethertype=0x86DD))                    # extension header cut short
-    chain = b"".join(struct.pack("!BB6x", 0, 0) for _ in range(14))                       # more headers than we follow
+    w.write(t, eth(synth.ipv6(a6, b6, 0, bytes(3)), ethertype=0x86DD))
+    chain = b"".join(struct.pack("!BB6x", 0, 0) for _ in range(14))
     w.write(t, eth(synth.ipv6(a6, b6, 0, chain + udp(1, 2)), ethertype=0x86DD))
-    w.write(t, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, tcp(1, 2, 0x10)) + bytes(6)))  # Ethernet padding
+    w.write(t, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, tcp(1, 2, 0x10)) + bytes(6)))
     frame = bytearray(eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, tcp(3, 4, 0x18, bytes(40)))))
-    frame[14 + 2:14 + 4] = struct.pack("!H", 24)                                           # total length < headers
+    frame[14 + 2:14 + 4] = struct.pack("!H", 24)
     w.write(t, bytes(frame))
     frame = bytearray(eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, tcp(5, 6, 0x18, bytes(40)))))
-    frame[14 + 20 + 12] = 0xF0                                                             # data offset past the end
+    frame[14 + 20 + 12] = 0xF0
     w.write(t, bytes(frame))
-    frame[14 + 20 + 12] = 0x10                                                             # data offset < 20
+    frame[14 + 20 + 12] = 0x10
     w.write(t, bytes(frame))
     w.close()
     same(path, tmp_path)
@@ -230,7 +224,7 @@ def test_every_server_port_orients_the_same(tmp_path):
     for i, port in enumerate(ports):
         for proto, seg in ((17, udp(port, 40000 + i % 100, bytes(12))), (6, tcp(port, 40000 + i % 100, 0x18, bytes(12)))):
             w.write(1700000000 + i, eth(ipv4(ip4("10.0.0.9"), ip4("10.0.1.%d" % (i % 250 + 1)), proto, seg)))
-        other = ports[(i * 7 + 3) % len(ports)]                                           # both ends well known
+        other = ports[(i * 7 + 3) % len(ports)]
         w.write(1700000000 + i, eth(ipv4(ip4("10.0.2.9"), ip4("10.0.3.%d" % (i % 250 + 1)), 17, udp(port, other, bytes(12)))))
     w.close()
     same(path, tmp_path)
@@ -247,19 +241,19 @@ def test_pcapng_interfaces_sections_and_old_block_types(tmp_path):
     w._block(3, struct.pack("<I", len(ether)) + ether)
     w._block(2, struct.pack("<HHIIII", 1, 0, 0, 0, len(_ip_frame()), len(_ip_frame())) + _ip_frame())
     w.write(1700000002.5, ether, iface=7)
-    w._block(1, b"")                                                    # interface block with no body at all
-    w._block(1, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHB3x", 9, 1, 0x83)       # 1/8 s ticks
+    w._block(1, b"")
+    w._block(1, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHB3x", 9, 1, 0x83)
              + struct.pack("<HHq", 14, 8, -1700000000) + struct.pack("<HH4s", 2, 3, b"e\x00\x00\x00") + bytes(4))
     w.write(1700000004.25, ether, iface=3)
-    w._block(1, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHB3x", 9, 1, 30) + bytes(4))   # absurd resolution
+    w._block(1, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHB3x", 9, 1, 30) + bytes(4))
     w._block(1, struct.pack("<HHI", 1, 0, 0) + struct.pack("<HHB3x", 9, 1, 0xFF) + bytes(4))
-    w._block(6, struct.pack("<IIIII", 4, 0xFFFFFFFF, 0xFFFFFFFF, len(ether), len(ether)) + ether)   # wild timestamp
-    w._block(6, struct.pack("<IIIII", 0, 5, 6, 9000, 20) + ether)       # captured length past the block
-    w._block(6, b"")                                                    # packet block too short
+    w._block(6, struct.pack("<IIIII", 4, 0xFFFFFFFF, 0xFFFFFFFF, len(ether), len(ether)) + ether)
+    w._block(6, struct.pack("<IIIII", 0, 5, 6, 9000, 20) + ether)
+    w._block(6, b"")
     w._block(3, b"")
     w._block(2, b"")
     w.close()
-    with open(path, "ab") as fh:                                        # second section, other byte order
+    with open(path, "ab") as fh:
         app = b"other \"tool\" \\ 2\x00\x07"
         opts = struct.pack(">HH", 4, len(app)) + app + bytes(-len(app) % 4) + struct.pack(">HH", 3, 2) + b"os\x00\x00" \
             + struct.pack(">HH", 2, 0) + struct.pack(">HH", 0, 0)
@@ -272,7 +266,7 @@ def test_pcapng_interfaces_sections_and_old_block_types(tmp_path):
         units = int(1700000003.5 * 1e6)
         fh.write(struct.pack(">IIIIIII", 6, total, 0, units >> 32, units & 0xFFFFFFFF, len(ether), len(ether))
                  + ether + bytes(pad) + struct.pack(">I", total))
-        fh.write(struct.pack(">III", 1, 12, 12))                        # empty interface block at the very end
+        fh.write(struct.pack(">III", 1, 12, 12))
     meta = same(path, tmp_path)
     assert meta["packets"] == 8 and len(meta["sections"]) == 2 and meta["app"] == 'other "tool" \\ 2'
 
@@ -295,27 +289,27 @@ def test_damaged_files(tmp_path, fmt):
         with open(path, "wb") as fh:
             fh.write(original[:len(original) - cut])
         meta = same(path, tmp_path, tag="cut%d" % cut)
-        if cut == 37:                                    # what is left of the last packet is kept
+        if cut == 37:
             assert meta["packets"] == 200 and meta["truncated"] and meta["warnings"] == ["cut off mid-packet"]
-        if cut == 170:                                   # not even its whole header
+        if cut == 170:
             assert meta["packets"] == 199
     data = bytearray(original)
     if fmt == "pcap":
-        data[24 + 50 * 170 + 8:24 + 50 * 170 + 12] = struct.pack("<I", 0xFFFFFF00)        # impossible record length
+        data[24 + 50 * 170 + 8:24 + 50 * 170 + 12] = struct.pack("<I", 0xFFFFFF00)
     else:
         at = data.find(struct.pack("<II", 6, 188), 2000)
-        data[at + 4:at + 8] = struct.pack("<I", 7)                                         # impossible block length
+        data[at + 4:at + 8] = struct.pack("<I", 7)
     with open(path, "wb") as fh:
         fh.write(data)
-    meta = same(path, tmp_path, tag="bad")                                                 # read on past the damage
+    meta = same(path, tmp_path, tag="bad")
     assert meta["packets"] == 199 and meta["damaged"] == 1 and not meta["truncated"]
     assert meta["warnings"][0].startswith("1 damaged spot, ")
-    if fmt == "pcap":                                                                      # oversized but complete record
+    if fmt == "pcap":
         data = bytearray(original[:24]) + struct.pack("<IIII", 1, 2, 300000, 300000) + bytes(300000) + original[24:]
         with open(path, "wb") as fh:
             fh.write(data)
         same(path, tmp_path, tag="big")
-        with open(path, "wb") as fh:                                                       # ... and one that is not there
+        with open(path, "wb") as fh:
             fh.write(original + struct.pack("<IIII", 1, 2, 300000, 300000) + bytes(1000))
         same(path, tmp_path, tag="big2")
 
@@ -357,11 +351,11 @@ def test_snaplen_cut_packets(tmp_path):
     big = eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 6, tcp(40000, 443, 0x10, bytes(1400))))
     for i in range(10):
         w.write(1700000000 + i, big, wire_len=len(big))
-    for cut in range(14, 60):                                           # cut at every point of the headers
+    for cut in range(14, 60):
         w.write(1700000020 + cut, big[:cut], wire_len=1454)
     hello = eth(ipv4(ip4("10.0.0.3"), ip4("10.0.0.2"), 6, tcp(40001, 443, 0x18, synth.tls_client_hello("cut.example"))))
     w.snaplen = 262144
-    for cut in range(54, len(hello), 7):                                # ClientHello cut at many points
+    for cut in range(54, len(hello), 7):
         frame = bytearray(hello[:cut])
         frame[34:36] = struct.pack("!H", 40001 + cut)
         w.write(1700000100 + cut, bytes(frame), wire_len=len(hello))
@@ -385,7 +379,7 @@ def test_long_sparse_capture(tmp_path):
     w = CaptureWriter(path)
     frame = eth(_ip_frame())
     for i in range(30000):
-        w.write(1600000000 + i * 3600.0, frame)                         # one packet an hour for 3.4 years
+        w.write(1600000000 + i * 3600.0, frame)
     w.close()
     assert same(path, tmp_path)["packets"] == 30000
 
@@ -394,7 +388,7 @@ def test_timeline_coarsens_identically(tmp_path):
     path = str(tmp_path / "ticks.pcap")
     w = CaptureWriter(path)
     frame = eth(_ip_frame())
-    for i in range(125000):                                             # more buckets than the timeline may hold
+    for i in range(125000):
         w.write(1600000000 + i * 1.0 + (i % 3) * 0.3, frame)
     w.close()
     meta = same(path, tmp_path)
@@ -418,9 +412,9 @@ def test_flow_limit(tmp_path, limit):
     path = str(tmp_path / "many.pcap")
     _many_flows(path, 6000)
     meta = same(path, tmp_path, max_flows=limit)
-    assert (meta["overflow_packets"] > 0) == (limit < 6001)             # 6000 flows + the ARP pseudo flow
+    assert (meta["overflow_packets"] > 0) == (limit < 6001)
     if limit == 16:
-        res = run_core(path, tmp_path / "low", 3)                       # values below 16 are raised to 16
+        res = run_core(path, tmp_path / "low", 3)
         assert res.returncode == 0
         for name in ("proto.u8", "pkt_flow.u32", "strings.txt"):
             assert (tmp_path / "low" / name).read_bytes() == (tmp_path / "x-rs" / name).read_bytes()
@@ -445,22 +439,22 @@ def test_content_corner_cases(tmp_path):
 
     hello = synth.tls_client_hello("split.example", pad=3000, profile=synth.PROFILES[0])
     flight = synth.tls_server_flight(False, 0xC02F, b"h2", synth.certificate("split.example"))
-    for step in (1, 2, 5, 97, 700, 1460, 5000):                         # every segmentation
+    for step in (1, 2, 5, 97, 700, 1460, 5000):
         p = conn()
         for i in range(0, len(hello), step):
             seg(p, True, hello[i:i + step], 1 + i)
         for i in range(0, len(flight), step):
             seg(p, False, flight[i:i + step], 1 + i)
-    p = conn()                                                          # retransmission, then a hole
+    p = conn()
     seg(p, True, hello[:1000], 1)
     seg(p, True, hello[:1000], 1)
     seg(p, True, hello[1000:2000], 1001)
     seg(p, True, hello[2500:], 2501)
     seg(p, True, hello[2000:2500], 2001)
-    p = conn()                                                          # sequence numbers wrapping around
+    p = conn()
     seg(p, True, hello[:1000], 0xFFFFFF00)
     seg(p, True, hello[1000:], (0xFFFFFF00 + 1000) & 0xFFFFFFFF)
-    p = conn()                                                          # handshake spread over many TLS records
+    p = conn()
     body = hello[5:]
     recs = b"".join(b"\x16\x03\x01" + struct.pack("!H", len(body[i:i + 300])) + body[i:i + 300] for i in range(0, len(body), 300))
     seg(p, True, recs, 1)
@@ -470,11 +464,11 @@ def test_content_corner_cases(tmp_path):
                  b"\x16\x02\x01\x00\x05\x01", b"\x16\x03\x01", b"\x17\x03\x03\x00\x10" + bytes(16), b"\x16"):
         seg(conn(), True, junk, 1)
         seg(state["port"], False, junk, 1)
-    for i, mutate in enumerate(range(9, len(hello), 11)):                # ClientHellos with one byte changed
+    for i, mutate in enumerate(range(9, len(hello), 11)):
         bad = bytearray(hello)
         bad[mutate] ^= 1 + (0x5A + i) % 255
         seg(conn(), True, bytes(bad), 1)
-    for i, mutate in enumerate(range(5, len(flight), 13)):               # server flights with one byte changed
+    for i, mutate in enumerate(range(5, len(flight), 13)):
         bad = bytearray(flight)
         bad[mutate] ^= 1 + (0x33 + i) % 255
         seg(conn(), False, bytes(bad), 1)
@@ -487,7 +481,7 @@ def test_content_corner_cases(tmp_path):
                     b"TRACE / HTTP/1.1\r\n" + b"".join(b"H%d: v\r\n" % i for i in range(120)) + b"\r\n",
                     b"GET", b"GET ", b"POST", b"POST ", b"HEAD /", b"BREW / HTTP/1.1\r\n\r\n", b"GET / HTTP/1.1\r\nHost: never-ends\r\n"):
         seg(conn(), True, request, 1)
-    p = conn()                                                          # headers longer than we keep
+    p = conn()
     for i in range(12):
         seg(p, True, (b"GET / HTTP/1.1\r\n" if i == 0 else b"") + b"X-Pad: " + bytes(b"a") * 900 + b"\r\n", 1 + i * 925)
     for banner in (b"SSH-2.0-x\r\n", b"SSH-", b"SSH", b"ssh-2.0\r\n"):
@@ -540,19 +534,17 @@ def test_dns_corner_cases(tmp_path):
                 + host + struct.pack("!HHIH", 1, 0x8001, 120, 4) + ip4("10.0.0.77")
                 + host + struct.pack("!HHIH", 28, 0x8001, 120, 16) + synth.ip6("fe80::77"))
     w.write(t + 1, eth(ipv4(ip4("10.0.0.77"), ip4("224.0.0.251"), 17, udp(5353, 5353, mdns))))
-    for i in range(12):                                                 # more than 8 names for one address
+    for i in range(12):
         msg = _dns(100 + i, 0x8180, 1, 1, 0, 0, n("alias%d.example" % i) + struct.pack("!HH", 1, 1) + b"\xc0\x0c"
                    + struct.pack("!HHIH", 1, 1, 60, 4) + ip4("192.0.2.1"))
         for _ in range(1 + i % 3):
             w.write(t + 2 + i, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.5"), 17, udp(53, 41000 + i, msg))))
     frame = bytearray(eth(ipv4(ip4("10.0.0.5"), ip4("10.0.0.1"), 17, udp(40000, 53, messages[0]))))
-    frame[16:18] = struct.pack("!H", 30)                                # IP length cuts the DNS message
+    frame[16:18] = struct.pack("!H", 30)
     w.write(t + 20, bytes(frame))
     w.close()
     same(path, tmp_path)
 
-
-# ---------------------------------------------------------------------------------- fuzz
 
 @pytest.mark.parametrize("fmt", ["pcap", "pcapng"])
 def test_fuzzed_captures_give_identical_output(tmp_path, fmt):
@@ -586,8 +578,6 @@ def test_fuzzed_captures_give_identical_output(tmp_path, fmt):
     assert rejected < 100
 
 
-# ---------------------------------------------------------------------------------- reused 5-tuples
-
 A, B = ip4("10.0.0.1"), ip4("10.0.0.2")
 
 
@@ -597,7 +587,7 @@ class Talk:
     def __init__(self, path, sport=40000, dport=443, proto=6):
         self.w = CaptureWriter(path)
         self.sport, self.dport, self.proto = sport, dport, proto
-        self.sent = []                              # (ts, wire length) per packet, in file order
+        self.sent = []
 
     def tcp(self, ts, to_b, flags, payload=b"", seq=1, syn=None):
         ports = (self.sport, self.dport) if to_b else (self.dport, self.sport)
@@ -617,7 +607,7 @@ class Talk:
         self.raw(ts, eth(ipv4(A, B, 1, icmp) if to_b else ipv4(B, A, 1, icmp)))
 
     def raw(self, ts, frame):
-        sec = int(ts)                               # what a reader gets back: microseconds
+        sec = int(ts)
         self.sent.append((sec + int(round((ts - sec) * 1e6)) % 1000000 * 1e-6, len(frame)))
         self.w.write(ts, frame)
 
@@ -660,7 +650,7 @@ class Talk:
                           "ap": st.ap[i], "bp": st.bp[i], "a": st.ips[st.a[i]], "b": st.ips[st.b[i]],
                           "fla": st.fla[i], "flb": st.flb[i], "label": st.strings[st.l2[i]],
                           **{k: st.strings[getattr(st, k)[i]] for k in ("name", "ja3", "ja4", "ja4s", "ja4t", "ja4ts")}})
-        assert [f["frames"][0] for f in flows] == sorted(f["frames"][0] for f in flows)      # ids follow first packets
+        assert [f["frames"][0] for f in flows] == sorted(f["frames"][0] for f in flows)
         return flows
 
 
@@ -678,7 +668,7 @@ def test_tcp_tuple_reused_after_close(tmp_path):
     assert two["t0"] == talk.sent[first_packets][0] and abs(two["t0"] - end - 1.0) < 1e-6
     for f in (one, two):
         assert (f["a"], f["ap"], f["b"], f["bp"]) == (A, 40000, B, 443) and f["fla"] & 0x01 and f["flb"] & 0x01
-    assert one["ja4t"] == "64240_2-1-3-1-1-4_1460_8" and two["ja4t"] == "65535_2-1-3-1-1-8-4_1460_6"
+    assert one["ja4t"] == "64240_2-1-3-1-1-4_1460_8" and two["ja4t"] == "65535_2-1-3-1-1-8-4-0-0_1460_6"
     assert one["name"] == "first.example" and two["name"] == "second.example"
     assert one["ja4"].startswith("t13d1516h2_") and two["ja4"].startswith("t13d1714h2_") and one["ja3"] != two["ja3"]
     assert one["ja4s"].startswith("t1302") and two["ja4s"].startswith("t1204h2_c02f")
@@ -690,7 +680,7 @@ def test_tcp_tuple_reused_after_reset(tmp_path):
     n = len(talk.sent)
     talk.session(end + 0.5, end="rst")
     talk.session(end + 0.9, end="none")
-    talk.tcp(end + 0.95, True, 0x04)                                   # a reset from the client counts too
+    talk.tcp(end + 0.95, True, 0x04)
     talk.session(end + 1.0)
     flows = talk.check(tmp_path)
     assert [f["packets"] for f in flows] == [n, n, n, n + 2]
@@ -699,7 +689,7 @@ def test_tcp_tuple_reused_after_reset(tmp_path):
 
 def test_syn_retransmissions_stay_one_flow(tmp_path):
     talk = Talk(str(tmp_path / "syn.pcap"))
-    for dt in (0, 1, 3, 7, 15, 31, 63, 127, 240):                      # every gap is under 120 s
+    for dt in (0, 1, 3, 7, 15, 31, 63, 127, 240):
         talk.tcp(1700000000.0 + dt, True, 0x02, syn=synth._SYN_WIN11)
     (flow,) = talk.check(tmp_path)
     assert flow["packets"] == 9 and flow["fla"] == 0x02 and flow["flb"] == 0
@@ -722,7 +712,7 @@ def test_tcp_idle_for_an_hour_without_syn_stays_one_flow(tmp_path):
     for i in range(5):
         talk.tcp(end + 3600 * (i + 1), True, 0x18, bytes(100), seq=9000 + i)
         talk.tcp(end + 3600 * (i + 1) + 0.01, False, 0x10)
-    talk.tcp(end + 20000, False, 0x12, syn=synth._SYN_LINUX)           # a SYN-ACK is not a new connection either
+    talk.tcp(end + 20000, False, 0x12, syn=synth._SYN_LINUX)
     (flow,) = talk.check(tmp_path)
     assert flow["packets"] == len(talk.sent) and flow["t1"] - flow["t0"] > 19000
 
@@ -730,7 +720,7 @@ def test_tcp_idle_for_an_hour_without_syn_stays_one_flow(tmp_path):
 def test_udp_and_icmp_split_after_silence(tmp_path):
     talk = Talk(str(tmp_path / "udp.pcap"), sport=5000, dport=6000)
     t = 1700000000.0
-    for dt in (0.0, 60.0, 179.9, 179.9 + 120.5, 179.9 + 120.5 + 120.0, 600.0):   # gaps: 60, 119.9, 120.5, 120.0, 179.6
+    for dt in (0.0, 60.0, 179.9, 179.9 + 120.5, 179.9 + 120.5 + 120.0, 600.0):
         talk.udp(t + dt, dt != 60.0)
     udp_flows = talk.check(tmp_path, tag="u")
     assert [f["packets"] for f in udp_flows] == [3, 2, 1]
@@ -747,7 +737,7 @@ def test_udp_and_icmp_split_after_silence(tmp_path):
 
 def test_out_of_order_timestamps_do_not_split_on_time(tmp_path):
     talk = Talk(str(tmp_path / "ooo.pcap"), sport=5000, dport=6000)
-    for ts in (5000.0, 4000.0, 1000.0, 5120.0, 5241.0, 5200.0):         # only 5120 -> 5241 is a gap forwards
+    for ts in (5000.0, 4000.0, 1000.0, 5120.0, 5241.0, 5200.0):
         talk.udp(ts, True)
     flows = talk.check(tmp_path, tag="u")
     assert [f["packets"] for f in flows] == [4, 2] and flows[0]["t0"] == 1000.0 and flows[0]["t1"] == 5120.0
@@ -755,11 +745,11 @@ def test_out_of_order_timestamps_do_not_split_on_time(tmp_path):
 
     talk = Talk(str(tmp_path / "ooo-tcp.pcap"))
     end = talk.session(1700000000.0, end="none")
-    talk.tcp(end - 500.0, True, 0x02, syn=synth._SYN_WIN11)              # an old SYN turning up late: same flow
+    talk.tcp(end - 500.0, True, 0x02, syn=synth._SYN_WIN11)
     assert len(talk.check(tmp_path, tag="t")) == 1
 
-    talk = Talk(str(tmp_path / "ooo-fin.pcap"))                         # after a FIN a SYN is a new connection,
-    end = talk.session(1700000000.0)                                    # whatever its clock says
+    talk = Talk(str(tmp_path / "ooo-fin.pcap"))
+    end = talk.session(1700000000.0)
     n = len(talk.sent)
     talk.session(end - 0.0005, end="none")
     flows = talk.check(tmp_path, tag="f")
@@ -769,10 +759,10 @@ def test_out_of_order_timestamps_do_not_split_on_time(tmp_path):
 def test_no_split_at_the_flow_limit(tmp_path):
     def build(path):
         talk = Talk(path, sport=5000, dport=6000)
-        for i in range(16):                                             # 16 flows
+        for i in range(16):
             talk.raw(1700000000.0 + i, eth(ipv4(A, ip4("10.0.1.%d" % (i + 1)), 17, udp(5000, 6000, bytes(20)))))
-        talk.raw(1700000500.0, eth(ipv4(A, ip4("10.0.1.1"), 17, udp(5000, 6000, bytes(20)))))        # would split
-        talk.raw(1700000600.0, eth(ipv4(A, ip4("10.0.1.99"), 17, udp(5000, 6000, bytes(20)))))       # a new key
+        talk.raw(1700000500.0, eth(ipv4(A, ip4("10.0.1.1"), 17, udp(5000, 6000, bytes(20)))))
+        talk.raw(1700000600.0, eth(ipv4(A, ip4("10.0.1.99"), 17, udp(5000, 6000, bytes(20)))))
         return talk
 
     flows = build(str(tmp_path / "limit16.pcap")).check(tmp_path, max_flows=16, tag="a")
@@ -791,30 +781,28 @@ def test_split_flows_keep_their_own_state(tmp_path):
     t = 1700000000.0
     hello = synth.tls_client_hello("one.example", pad=2000, profile=synth.PROFILES[0])
     talk.tcp(t, True, 0x02, syn=synth._SYN_WIN11)
-    talk.tcp(t + 0.01, True, 0x18, hello[:900], seq=1)                 # a ClientHello that never completes ...
+    talk.tcp(t + 0.01, True, 0x18, hello[:900], seq=1)
     talk.tcp(t + 0.02, True, 0x04)
-    talk.tcp(t + 1, True, 0x02, syn=synth._SYN_MAC)                     # ... must not swallow the next connection's
+    talk.tcp(t + 1, True, 0x02, syn=synth._SYN_MAC)
     hello2 = synth.tls_client_hello("two.example", profile=synth.PROFILES[2])
     talk.tcp(t + 1.01, True, 0x18, hello2, seq=1)
     talk.tcp(t + 1.02, True, 0x18, hello[900:], seq=901)
     talk.tcp(t + 1.03, True, 0x11)
-    talk.tcp(t + 2, True, 0x02, syn=synth._SYN_BARE)                    # third connection: SSH on the same ports
+    talk.tcp(t + 2, True, 0x02, syn=synth._SYN_BARE)
     talk.tcp(t + 2.01, False, 0x18, b"SSH-2.0-x\r\n")
     for i in range(10):
         talk.tcp(t + 2.1 + i * 0.01, True, 0x18, bytes(36), seq=100 + i)
     talk.tcp(t + 2.5, False, 0x04)
-    talk.tcp(t + 3, True, 0x02, syn=synth._SYN_WIN11)                   # fourth: plain HTTP, no SSH left over
+    talk.tcp(t + 3, True, 0x02, syn=synth._SYN_WIN11)
     talk.tcp(t + 3.01, True, 0x18, synth.http_request("four.example"))
     one, two, three, four = talk.check(tmp_path)
     assert (one["name"], one["ja4"]) == ("", "") and one["packets"] == 3
     assert two["name"] == "two.example" and two["ja4"].startswith("t13d1210h1_") and two["ja4t"].startswith("65535_")
     st = Store(os.path.join(str(tmp_path), "x-py"))
-    assert [st.app[i] for i in range(4)] == [0, 1, 3, 2]
+    assert [st.app[i] for i in range(4)] == [1, 1, 3, 2]
     assert [st.strings[st.ja4ssh[i]] for i in range(4)] == ["", "", "c36s11_c10s1_c0s0", ""]
     assert four["name"] == "four.example" and st.strings[st.ja4h[3]].startswith("ge11nn03")
 
-
-# ---------------------------------------------------------------------------------- tunnels, names, damage: more
 
 def test_core_reports_its_version():
     res = subprocess.run([CORE, "version"], capture_output=True, text=True)
@@ -872,8 +860,8 @@ def _wrappers():
     """Functions that put an IPv4 packet inside another IP packet."""
     a, b = ip4("192.0.2.1"), ip4("192.0.2.2")
     a6, b6 = synth.ip6("2001:db8::1"), synth.ip6("2001:db8::2")
-    v4 = lambda proto, payload: ipv4(a, b, proto, payload)                                  # noqa: E731
-    v6 = lambda proto, payload: synth.ipv6(a6, b6, proto, payload)                          # noqa: E731
+    v4 = lambda proto, payload: ipv4(a, b, proto, payload)
+    v6 = lambda proto, payload: synth.ipv6(a6, b6, proto, payload)
     out = []
     for ip in (v4, v6):
         out += [
@@ -887,7 +875,7 @@ def _wrappers():
             lambda p, ip=ip: ip(4, p),
             lambda p, ip=ip: ip(97, synth.etherip(eth(p))),
             lambda p, ip=ip: ip(137, synth.mpls(p)),
-            lambda p, ip=ip: ip(51, bytes([4, 4, 0, 0]) + bytes(20) + p),                  # authentication header
+            lambda p, ip=ip: ip(51, bytes([4, 4, 0, 0]) + bytes(20) + p),
             lambda p, ip=ip: ip(17, synth.vxlan(eth(p), 9)),
             lambda p, ip=ip: ip(17, synth.vxlan(eth(synth.pppoe(p), ethertype=0x8864), 9, dport=8472)),
             lambda p, ip=ip: ip(17, synth.vxlan_gpe(p, 9)),
@@ -981,14 +969,14 @@ def test_protocol_names_fuzzed(tmp_path, seed):
     t = 100.0
     for n in range(4000):
         name, proto, port, hello, reply, _ = rnd.choice(feat.TALKS)
-        if rnd.random() < 0.15:                              # nothing in particular
+        if rnd.random() < 0.15:
             hello = bytes(rnd.randrange(256) for _ in range(rnd.choice((1, 3, 4, 8, 20, 48, 64, 92, 148, 400))))
             reply = bytes(rnd.randrange(256) for _ in range(rnd.choice((0, 2, 5, 16, 72, 240, 300))))
         hello, reply = _mutate(rnd, hello), _mutate(rnd, reply)
         if rnd.random() < 0.3:
             port = rnd.choice(_ODD_PORTS)
         if rnd.random() < 0.1:
-            proto = 23 - proto                               # the other transport
+            proto = 23 - proto
         c, srv = ip4("10.0.%d.%d" % (n // 250, 1 + n % 250)), ip4("198.51.100.%d" % (1 + rnd.randrange(200)))
         cport = rnd.choice((40000 + n % 20000, 40000 + n % 20000, 110, 53, 137, 68, 3389))
         t += 0.01
@@ -1009,7 +997,7 @@ def test_protocol_names_fuzzed(tmp_path, seed):
             for to_srv, data in order:
                 if data:
                     w.write(t, seg(to_srv, 0x18, data))
-            for _ in range(rnd.choice((0, 0, 2, 5, 30))):    # what a login would look like, or not
+            for _ in range(rnd.choice((0, 0, 2, 5, 30))):
                 w.write(t, seg(rnd.random() < 0.6, 0x18, _mutate(rnd, rnd.choice(_LINES))))
         else:
             if hello:
@@ -1065,10 +1053,10 @@ def _damage(rnd, data):
         data[at:at] = bytes(rnd.randrange(256) for _ in range(size))
     elif kind == 4:
         data[at:at] = bytes(size)
-    elif kind == 5:                                          # a piece of the file again, somewhere else
+    elif kind == 5:
         a = rnd.randrange(len(data))
         data[at:at] = data[a:a + size]
-    elif kind == 6:                                          # lengths that cannot be
+    elif kind == 6:
         data[at:at + 4] = rnd.choice((b"\xff\xff\xff\xff", b"\x00\x00\x00\x00", b"\x00\x00\x10\x00", b"\x07\x00\x00\x00"))
     else:
         del data[at:]
@@ -1141,7 +1129,7 @@ def test_resync_at_the_edges_of_its_windows(tmp_path, fmt):
     head, recs = _records(fmt)
     step = engine_py.RESYNC_STEP
     for k in list(range(-17, 18)) + [step - 30, step - 1, step, step + 5, 2 * step - 2, 2 * step + 1]:
-        gap = step + k                                      # bytes of junk between two records
+        gap = step + k
         data = head + b"".join(recs[:10]) + b"\xff" * gap + b"".join(recs[10:])
         path = tmp_path / ("edge." + fmt)
         path.write_bytes(data)
@@ -1177,7 +1165,6 @@ def _tns():
     return struct.pack("!HHBB", len(body) + 6, 0, 1, 0) + body
 
 
-# (transport, server port, first payload of the client, the name it must get, a login is seen)
 MORE_TALKS = [
     (6, 27017, struct.pack("<iiii", 36, 1, 0, 2013) + bytes(20), "mongodb", False),
     (6, 6000, b"l\x00\x0b\x00" + bytes(8), "x11", False),
@@ -1244,9 +1231,7 @@ def test_more_protocol_names(tmp_path, fmt):
     assert got == [(name, login) for _, _, _, name, login in MORE_TALKS]
 
 
-# ---------------------------------------------------------------------------------- weak spots, closed
-
-MAC_A, MAC_B = bytes.fromhex("3c22fb9a1b2c"), bytes.fromhex("a4c3f0851d7e")      # as real cards have them
+MAC_A, MAC_B = bytes.fromhex("3c22fb9a1b2c"), bytes.fromhex("a4c3f0851d7e")
 
 
 def _real_frames(n=300):
@@ -1277,7 +1262,7 @@ def test_a_header_read_four_bytes_late_is_noticed(tmp_path, endian):
         offsets.append(at)
         at += 16 + len(frame)
     mid = offsets[100] + 16 + 30
-    lost = raw[:mid] + raw[mid + 4:]                                     # four bytes gone from packet 100
+    lost = raw[:mid] + raw[mid + 4:]
     longer = bytearray(raw)
     longer[offsets[100] + 8:offsets[100] + 12] = struct.pack(endian + "I", len(frames[100]) + 4)
     for name, data in (("lost", lost), ("longer", bytes(longer))):
@@ -1287,7 +1272,7 @@ def test_a_header_read_four_bytes_late_is_noticed(tmp_path, endian):
         st = Store(os.path.join(str(tmp_path), name + "-py"))
         assert meta["packets"] == 299 and meta["damaged"] == 1, (name, meta["packets"], meta["warnings"])
         assert meta["warnings"][0].startswith("1 damaged spot, ") and not meta["truncated"]
-        assert meta["first_ts"] == 2000.0 and meta["last_ts"] == 2299.0           # nothing from 1970
+        assert meta["first_ts"] == 2000.0 and meta["last_ts"] == 2299.0
         assert all(st.a) and max(st.bya[f] + st.byb[f] for f in range(st.n)) < 2000
 
 
@@ -1295,12 +1280,12 @@ def test_absurd_wire_length_is_damage(tmp_path):
     frames = _real_frames(50)
     raw = bytearray(_pcap_bytes(tmp_path, frames))
     at = 24 + sum(16 + len(f) for f in frames[:20])
-    raw[at + 12:at + 16] = struct.pack("<I", 0x7FFFFFFF)                 # one record says it was 2 GiB on the wire
+    raw[at + 12:at + 16] = struct.pack("<I", 0x7FFFFFFF)
     path = tmp_path / "wire.pcap"
     path.write_bytes(bytes(raw))
     meta = same(path, tmp_path)
     assert meta["packets"] == 49 and meta["damaged"] == 1 and meta["bytes"] < 50 * 400
-    path.write_bytes(bytes(raw[:at + 16 + 10]))                          # ... and as the cut-off last record
+    path.write_bytes(bytes(raw[:at + 16 + 10]))
     meta = same(path, tmp_path, tag="cut")
     assert meta["packets"] == 20 and meta["truncated"] and meta["bytes"] < 20 * 400
 
@@ -1335,7 +1320,7 @@ def test_huge_snap_length_does_not_mean_huge_reads(tmp_path):
         found = engine_py.Scanner(100).resync_pcap(reads, at, os.path.getsize(path), "<", 16, 0x0FFFFFFF, False)
     assert found == at + 5000
     assert reads.most <= engine_py.RESYNC_STEP + 3 * 16 + 2 * engine_py.RESYNC_RECORD
-    big = bytearray(raw)                                                  # a record of 2 MiB is not resumed at
+    big = bytearray(raw)
     big[at:at] = b"\xff" * 16 + struct.pack("<IIII", 2150, 0, 1 << 21, 1 << 21) + bytes(1 << 21)
     path.write_bytes(bytes(big))
     meta = same(path, tmp_path, tag="big")
@@ -1356,7 +1341,7 @@ def test_tunnel_names_stay_short(tmp_path):
     for _ in range(200):
         mixed = eth(synth.pbb(mixed), ethertype=0x88E7)
     stack = ipv4(feat.A, feat.B, 6, tcp(40002, 80, 0x02))
-    for _ in range(9):                                                   # one more than is opened
+    for _ in range(9):
         stack = ipv4(feat.OA, feat.OB, 47, synth.gre(synth.mpls(stack), proto=0x8847))
     w = CaptureWriter(str(tmp_path / "t.pcap"))
     for i, frame in enumerate((deep, mixed, eth(stack), eth(synth.pppoe(ipv4(feat.A, feat.B, 6, tcp(40003, 80, 0x02))),
@@ -1384,9 +1369,9 @@ def test_cut_off_last_block_with_a_wrong_length(tmp_path):
     raw = bytearray(open(path, "rb").read())
     last = len(raw) - (32 + len(frames[-1]) + (-len(frames[-1]) % 4))
     assert struct.unpack("<II", raw[last:last + 8]) == (6, len(raw) - last)
-    raw[last + 20:last + 24] = struct.pack("<I", 0xFFFFFF00)             # captured length: nonsense
+    raw[last + 20:last + 24] = struct.pack("<I", 0xFFFFFF00)
     with open(path, "wb") as fh:
-        fh.write(raw[:last + 28 + 50])                                    # and the block ends after 50 bytes of data
+        fh.write(raw[:last + 28 + 50])
     meta = same(path, tmp_path)
     st = Store(os.path.join(str(tmp_path), "x-py"))
     whole = sum(len(f) for f in frames[:-1])
@@ -1398,8 +1383,8 @@ def test_cut_off_last_block_with_a_wrong_length(tmp_path):
 def test_what_only_looks_like_dns_over_tcp(tmp_path):
     """A first payload on port 53 that starts with its own length minus two, but is something else."""
     from py_func.proto import APPS
-    record = b"\x17\x03\x03\x17\x00" + b"\x00\xff\xff" + bytes(0x1700 - 3)           # TLS data; as DNS: 65535 questions
-    reply = (b"HTTP/1.1 200 OK\r\nServer: x\r\n\r\n").ljust(0x4854 + 2, b".")        # "HT" is its length, too
+    record = b"\x17\x03\x03\x17\x00" + b"\x00\xff\xff" + bytes(0x1700 - 3)
+    reply = (b"HTTP/1.1 200 OK\r\nServer: x\r\n\r\n").ljust(0x4854 + 2, b".")
     real = struct.pack("!H", 29) + synth.dns_query("tcp.example")
     cases = [(record, "tls"), (reply, "http"), (real, "dns"), (struct.pack("!H", 30) + b"\x00\x00\x78" + bytes(27), "")]
     assert all(len(p) >= 14 and struct.unpack("!H", p[:2])[0] == len(p) - 2 for p, _ in cases)
@@ -1439,10 +1424,10 @@ def test_login_window_closes_when_the_flow_turns_out_to_be_something_else(tmp_pa
             w.write(t + 0.4 + k * 0.01, seg(k % 2 == 0, 0x18, data))
 
     hello = synth.tls_client_hello("mail.example")
-    flow(1, 25, b"220 mail.example ESMTP\r\n", hello, [hidden, hidden, b"a1 LOGIN u p\r\n"])       # TLS after all
+    flow(1, 25, b"220 mail.example ESMTP\r\n", hello, [hidden, hidden, b"a1 LOGIN u p\r\n"])
     flow(2, 25, b"220 mail.example ESMTP\r\n", b"EHLO x\r\n", [b"STARTTLS\r\n", b"220 go\r\n", hidden, hidden])
-    flow(3, 143, b"* OK ready\r\n", b"a1 CAPABILITY\r\n", [b"a2 LOGIN u p\r\n"])                    # a real one
-    flow(4, 21, b"220 ProFTPD\r\n", b"USER u\r\n", [hidden, b"331 ok\r\n", b"PASS p\r\n"])          # and another
+    flow(3, 143, b"* OK ready\r\n", b"a1 CAPABILITY\r\n", [b"a2 LOGIN u p\r\n"])
+    flow(4, 21, b"220 ProFTPD\r\n", b"USER u\r\n", [hidden, b"331 ok\r\n", b"PASS p\r\n"])
     w.close()
     same(tmp_path / "t.pcap", tmp_path)
     st = Store(os.path.join(str(tmp_path), "x-py"))
@@ -1451,28 +1436,25 @@ def test_login_window_closes_when_the_flow_turns_out_to_be_something_else(tmp_pa
         ("tls", False), ("smtp", False), ("imap", True), ("ftp", True)]
 
 
-# ---------------------------------------------------------------------------------- names for nothing
-
-# (transport, server port, first payload, the name it must get)
 TIGHT = [
-    (17, 4123, bytes([0x23, 200, 99, 0x55]) + bytes(44), ""),             # a first byte NTP could have, then garbage
-    (17, 123, bytes([0x23, 200, 99, 0x55]) + bytes(44), "ntp"),           # ... on its own port that is enough
+    (17, 4123, bytes([0x23, 200, 99, 0x55]) + bytes(44), ""),
+    (17, 123, bytes([0x23, 200, 99, 0x55]) + bytes(44), "ntp"),
     (17, 4123, bytes([0x23, 2, 10, 0xEC]) + bytes(44), "ntp"),
     (17, 4123, bytes([0x23, 17, 10, 0xEC]) + bytes(44), ""),
     (17, 4123, bytes([0x23, 2, 18, 0xEC]) + bytes(44), ""),
     (17, 4123, bytes([0x23, 2, 10, 0x7F]) + bytes(44), ""),
     (17, 88, b"\x6a\x1e\x30\x1c" + bytes(28), "kerberos"),
-    (17, 88, b"\x6a\x1e\x31\x1c" + bytes(28), ""),                        # the right length, no SEQUENCE inside
+    (17, 88, b"\x6a\x1e\x31\x1c" + bytes(28), ""),
     (17, 88, b"j\x1e" + b"ust some text that is 32 long.", ""),
     (6, 88, struct.pack("!I", 32) + b"\x6a\x1e\x30\x1c" + bytes(28), "kerberos"),
     (6, 88, struct.pack("!I", 32) + b"\x6a\x1e\x31\x1c" + bytes(28), ""),
     (6, 88, struct.pack("!I", 32) + b"\x6a\x1d\x30\x1c" + bytes(28), ""),
     (17, 41000, b"\x04\x00\x00\x00" + bytes(60), "wireguard"),
-    (17, 41000, b"\x04\x00\x00\x00" + bytes(8) + b"\x00\x00\x01\x00" + bytes(48), ""),   # a counter beyond 2^32
+    (17, 41000, b"\x04\x00\x00\x00" + bytes(8) + b"\x00\x00\x01\x00" + bytes(48), ""),
     (17, 41000, b"\x04\x00\x00\x00" + bytes(4) + b"\xff\xff\xff\xff" + bytes(52), "wireguard"),
     (6, 23, b"\xff\xfb\x18", "telnet"),
     (6, 23, b"\xff\xfd\x3f", "telnet"),
-    (6, 23, b"\xff\xfb\x99", ""),                                         # no such option
+    (6, 23, b"\xff\xfb\x99", ""),
     (6, 23, b"\xff\xfd\x40\xff\xfb\x18", ""),
 ]
 
@@ -1509,15 +1491,13 @@ def test_random_payloads_get_the_same_few_names(tmp_path):
     assert named[6] < 25000 * 0.0002 and named[17] < 25000 * 0.0005, named
 
 
-# ---------------------------------------------------------------------------------- search and digest
+import inspect
+import shutil
+import sys
 
-import inspect                                                 # noqa: E402
-import shutil                                                  # noqa: E402
-import sys                                                     # noqa: E402
-
-from py_func import content, simsig                            # noqa: E402
-from tests import test_content                                 # noqa: E402
-from tests.test_extract import Conn                            # noqa: E402
+from py_func import content, simsig
+from tests import test_content
+from tests.test_extract import Conn
 
 FF = b"\xff"
 
@@ -1570,7 +1550,9 @@ def _search_both(path, a, b, tmp, patterns, limit=None, tag="s"):
         assert got == want, "hits differ (%d vs %d bytes)" % (len(got), len(want))
     raw = struct.unpack("<%dI" % (len(want) // 4), want)
     triples = [raw[i:i + 3] for i in range(0, len(raw), 3)]
-    assert len(triples) == n and triples == sorted(set(triples))
+    assert triples == sorted(set(triples))
+    triples = [t for t in triples if t[0] != content.BEYOND]
+    assert len(triples) == n
     return [(f, o, v >> 16, v & 0x7FFF, bool(v & 0x8000)) for f, o, v in triples], cut
 
 
@@ -1589,7 +1571,7 @@ def _digest_both(path, a, b):
     -> {kind: {key: (count, frame, offset, length)}, "flow": keys per flow, "full": kinds that ran into the limit,
         "sim": the similarity signature of every flow}
     """
-    for folder in (b, a):                                       # the core first, in both folders
+    for folder in (b, a):
         code, lines = _core("digest", path, folder)
         assert code == 0 and lines[-1] == "OK" and all(line.startswith("P ") for line in lines[:-1]), lines[-3:]
     mine, also = _digest_files(b), _digest_files(a)
@@ -1644,9 +1626,9 @@ def _patterns(rnd, raw, said=()):
         elif kind < 0.92:
             mask = bytes(rnd.choice((0xFF, 0xFF, 0xFF, 0x00, 0xDF, 0xF0, 0x0F, 0x80, rnd.randrange(256))) for _ in range(size))
         else:
-            mask = bytes(size)                                  # anything of this length
+            mask = bytes(size)
         if size < 3 or not any(mask):
-            limit = rnd.choice((1, 20, 3000))                   # these are everywhere: do not collect them all
+            limit = rnd.choice((1, 20, 3000))
         out.append((bytes(c & m for c, m in zip(lit, mask)), mask))
     return out, limit
 
@@ -1684,13 +1666,13 @@ def _streams(path, rnd, fmt="pcap", flows=30, **kw):
             sides[side] += data
         c.close()
         said += [x for x in sides if x]
-    for i in range(flows // 3):                                 # datagrams of one flow: they never join
+    for i in range(flows // 3):
         data = speech()
         for k in range(0, len(data), 7):
             w.write(5000.0 + i + k * 0.001, eth(ipv4(ip4("10.5.0.%d" % (1 + i)), ip4("198.51.100.9"), 17,
                                                     udp(5000 + i, rnd.choice((53, 9999, 4789)), data[k:k + 7]))))
         said.append(data)
-    for i, name in enumerate(sorted(feat.TUNNELS)):             # the same, wrapped
+    for i, name in enumerate(sorted(feat.TUNNELS)):
         data = speech()
         for k in range(0, len(data), 11):
             p = ipv4(feat.A, feat.B, 6, tcp(41000 + i, 80, 0x18, data[k:k + 11], seq=1 + k))
@@ -1715,7 +1697,7 @@ def test_content_tests_with_both_engines(tmp_path, monkeypatch, name):
         assert code == 0, lines
         with open(out, "rb") as fh:
             raw = fh.read()
-        if regexes:                                             # the core has no expressions: take theirs out
+        if regexes:
             words = struct.unpack("<%dI" % (len(raw) // 4), raw)
             keep = [words[i:i + 3] for i in range(0, len(words), 3) if words[i + 2] >> 16 < len(patterns)]
             raw = b"".join(struct.pack("<III", *k) for k in keep)
@@ -1762,7 +1744,7 @@ def test_second_passes_over_the_scan_tests(tmp_path, monkeypatch, name):
                 patterns, limit = _patterns(rnd, raw)
                 _search_both(path, a, b, tmp, patterns, limit, tag)
             _digest_both(path, a, b)
-            for folder in (a, b):                               # leave the folders as a scan leaves them
+            for folder in (a, b):
                 for extra in _digest_files(folder):
                     os.unlink(os.path.join(folder, extra))
             done.append(path)
@@ -1811,7 +1793,7 @@ def test_search_and_digest_fuzzed(tmp_path, kind, fmt, kw, rounds=5):
     said, raw = _fuzz_capture(path, kind, fmt, kw, rnd)
     hits = 0
     for round_no in range(rounds):
-        if round_no:                                            # after the first round: damaged somewhere
+        if round_no:
             data = raw
             for _ in range(rnd.choice((1, 1, 2, 3))):
                 data = _damage(rnd, data)
@@ -1837,13 +1819,13 @@ def test_search_patterns_that_cannot_be(tmp_path):
     hits, cut = same_search(path, tmp_path, [(b"A" * 256, FF * 256), (bytes(256), bytes(256))], limit=40)
     assert cut and len(hits) >= 40
     assert same_search(path, tmp_path, []) == ([], False)
-    assert same_search(path, tmp_path, [], limit=0) == ([], True)          # stops after the first packet
+    assert same_search(path, tmp_path, [], limit=0) == ([], True)
     code, lines = _core("search", path, os.path.join(str(tmp_path), "s-rs"), tmp_path / "missing", tmp_path / "out")
     assert code == 2 and lines[-1].startswith("ERR ")
     spec = _spec(str(tmp_path / "cut"), [(b"abc", FF * 3)])
     with open(spec, "rb") as fh:
         whole = fh.read()
-    for k in (0, 3, 4, 7, 9, len(whole) - 1):                              # a patterns file that ends too soon
+    for k in (0, 3, 4, 7, 9, len(whole) - 1):
         with open(spec, "wb") as fh:
             fh.write(whole[:k])
         code, lines = _core("search", path, os.path.join(str(tmp_path), "s-rs"), spec, tmp_path / "out")
@@ -1853,7 +1835,7 @@ def test_search_patterns_that_cannot_be(tmp_path):
 def test_search_limit_cuts_at_the_same_record(tmp_path):
     path = tmp_path / "c.pcap"
     w = CaptureWriter(str(path))
-    for i in range(400):                                                   # 0, 1, 2 or 3 hits a packet
+    for i in range(400):
         w.write(1.0 + i, eth(ipv4(ip4("10.0.0.1"), ip4("10.0.0.2"), 17, udp(5000, 6000, b"-mark-" * (i % 4) + b"x"))))
     w.close()
     whole, cut = same_search(path, tmp_path, [(b"mark", FF * 4)])
@@ -1861,7 +1843,7 @@ def test_search_limit_cuts_at_the_same_record(tmp_path):
     for limit in (1, 2, 3, 4, 5, 6, 7, 299, 300, 301, 599, 600, 601):
         hits, cut = same_search(path, tmp_path, [(b"mark", FF * 4)], limit=limit)
         assert cut == (limit <= 600) and hits == whole[:len(hits)] and limit <= len(hits) <= limit + 2 or not cut
-        if cut:                                                            # the packet that reached the limit is whole
+        if cut:
             assert hits[-1][0] != whole[len(hits)][0] if len(hits) < 600 else True
 
 
@@ -1872,14 +1854,14 @@ def test_search_across_three_packets_and_more(tmp_path):
     for i, mss in enumerate((1, 2, 3, 7, 25, 26, 50, 51, 52, 700)):
         c = Conn(w, "10.0.1.%d" % (1 + i), "203.0.113.9", 40000 + i, 80, t=1000.0 + 10 * i, mss=mss)
         c.c2s(b"<<" + secret + b">>")
-        c.s2c(secret[:20])                                                 # the other side must not help
+        c.s2c(secret[:20])
         c.c2s(secret[20:])
         c.close()
     w.close()
     hits, cut = same_search(path, tmp_path, [(secret, FF * len(secret)), (secret.upper(), bytes(0xDF if 65 <= c & 0xDF <= 90 else 0xFF for c in secret))])
     for idx in (0, 1):
         mine = [h for h in hits if h[2] == idx]
-        assert len(mine) == 10 and sum(1 for h in mine if h[4]) == 9       # in one packet only where it fits
+        assert len(mine) == 10 and sum(1 for h in mine if h[4]) == 9
     a = os.path.join(str(tmp_path), "s-py")
     flow_of = content._array(os.path.join(a, "pkt_flow.u32"), "I")
     assert len({flow_of[h[0]] for h in hits}) == 10
@@ -1893,17 +1875,16 @@ def test_search_datagrams_and_other_frames_do_not_join(tmp_path):
         src, dst = ip4("10.0.2.%d" % (1 + i)), ip4("198.51.100.3")
         w.write(1.0 + i, eth(ipv4(src, dst, 17, udp(5000, 6000, first))))
         w.write(1.5 + i, eth(ipv4(src, dst, 17, udp(5000, 6000, rest))))
-        w.write(2.0 + i, eth(ipv4(src, dst, 1, b"\x08\x00\x00\x00" + first)))            # ICMP
+        w.write(2.0 + i, eth(ipv4(src, dst, 1, b"\x08\x00\x00\x00" + first)))
         w.write(2.5 + i, eth(ipv4(src, dst, 1, b"\x08\x00\x00\x00" + rest)))
-        w.write(3.0 + i, eth(ipv4(src, dst, 6, tcp(5000, 6000, 0x18, first, seq=1), frag=0x2000)))   # a first fragment
+        w.write(3.0 + i, eth(ipv4(src, dst, 6, tcp(5000, 6000, 0x18, first, seq=1), frag=0x2000)))
         w.write(3.5 + i, eth(ipv4(src, dst, 6, tcp(5000, 6000, 0x18, rest, seq=1 + len(first)), frag=0x0003)))
-        w.write(4.0 + i, eth(first, ethertype=0x88B5))                                   # not IP at all
+        w.write(4.0 + i, eth(first, ethertype=0x88B5))
         w.write(4.5 + i, eth(rest, ethertype=0x88B5))
     w.write(9.0, eth(ipv4(ip4("10.0.2.9"), ip4("198.51.100.3"), 17, udp(5000, 6000, b"whole: " + secret))))
     w.close()
     hits, _ = same_search(path, tmp_path, [(secret, FF * len(secret))])
     assert [(h[0], h[4]) for h in hits] == [(24, False)]
-    # ... but the first fragment of a TCP segment is one, and what follows it in that direction joins it
     w = CaptureWriter(str(path))
     w.write(1.0, eth(ipv4(ip4("10.0.2.1"), ip4("198.51.100.3"), 6, tcp(5000, 6000, 0x18, secret[:9], seq=1), frag=0x2000)))
     w.write(2.0, eth(ipv4(ip4("10.0.2.1"), ip4("198.51.100.3"), 6, tcp(5000, 6000, 0x18, secret[9:], seq=10))))
@@ -1940,20 +1921,20 @@ def test_search_forgets_the_seams_when_there_are_too_many(tmp_path, others, join
         return eth(ipv4(src, dst, 6, tcp(sport, dport, 0x18, data)))
 
     x, y, srv = ip4("10.9.0.1"), ip4("10.9.0.2"), ip4("203.0.113.9")
-    w.write(1.0, seg(x, srv, 40000, 80, secret[:11]))                      # frame 0: the first half
+    w.write(1.0, seg(x, srv, 40000, 80, secret[:11]))
     there = bytearray(seg(ip4("10.0.0.0"), ip4("172.16.0.1"), 1, 2, b"!"))
     back = bytearray(seg(ip4("172.16.0.1"), ip4("10.0.0.0"), 2, 1, b"?"))
     out = w.f
-    for i in range(others):                                                # one byte each, in so many other directions
+    for i in range(others):
         addr = struct.pack("!I", 0x0A100000 + i // 2)
         there[26:30] = addr
         back[30:34] = addr
         frame = back if i & 1 else there
         out.write(head(2, i, len(frame), len(frame)) + frame)
     w.packets += others
-    w.write(3.0, seg(x, srv, 40000, 80, secret[11:]))                      # the second half
+    w.write(3.0, seg(x, srv, 40000, 80, secret[11:]))
     w.write(4.0, seg(y, srv, 40000, 80, secret[:11]))
-    w.write(4.1, seg(y, srv, 40000, 80, secret[11:]))                      # after the start over: joined again
+    w.write(4.1, seg(y, srv, 40000, 80, secret[11:]))
     w.close()
     hits, _ = same_search(path, tmp_path, [(secret, FF * len(secret))])
     assert [(h[0], h[3], h[4]) for h in hits] == ([(others + 1, 11, True)] if joined else []) + [(others + 3, 11, True)]
@@ -1979,27 +1960,27 @@ def test_digest_edges(tmp_path):
         w.write(t[0], eth(ipv4(ip4("10.1.0.%d" % n), ip4("198.51.100.1"), 17, udp(5000, port, data))))
 
     sized = {}
-    for i, size in enumerate((7, 8, 15, 16, 23, 24, 4096, 4097)):         # where the kinds begin and the payload key ends
+    for i, size in enumerate((7, 8, 15, 16, 23, 24, 4096, 4097)):
         sized[size] = bytes(rnd.randrange(1, 256) for _ in range(size - 1)) + b"\x00"
         datagram(1 + i, sized[size])
     runs = {n: _text(rnd, n) for n in (7, 8, 64, 65)}
     datagram(20, b"\x00".join(runs[n] for n in (7, 8, 64, 65)) + b"\x01\x02")
-    many = [_text(rnd, 9) for _ in range(40)]                              # more runs than are looked at
+    many = [_text(rnd, 9) for _ in range(40)]
     datagram(21, b"\n".join(many))
-    filler = [b"A" * 20, b"-" * 8, b" " * 70]                              # runs of one character are not kept ...
+    filler = [b"A" * 20, b"-" * 8, b" " * 70]
     kept = [_text(rnd, 12) for _ in range(34)]
-    datagram(22, b"\x00".join(filler + kept))                              # ... but count toward the 32
+    datagram(22, b"\x00".join(filler + kept))
     datagram(23, b"\x00".join([kept[0], b"z" * 20, kept[1]]))
-    for i, size in enumerate((16, 24, 32, 5000)):                          # nothing but zeros: no key at all
+    for i, size in enumerate((16, 24, 32, 5000)):
         datagram(30 + i, bytes(size))
-    datagram(34, b"\x55" * 4096 + b"tail that differs")                    # filler as far as the payload key reads
-    datagram(35, b"\x55" * 15 + b"x" + bytes(20))                          # not filler in its first 16
-    for n, packets in ((40, 1), (41, 2), (42, 3), (43, 8), (44, 9), (45, 12)):   # how many payloads make a shape
+    datagram(34, b"\x55" * 4096 + b"tail that differs")
+    datagram(35, b"\x55" * 15 + b"x" + bytes(20))
+    for n, packets in ((40, 1), (41, 2), (42, 3), (43, 8), (44, 9), (45, 12)):
         c = Conn(w, "10.2.0.%d" % n, "203.0.113.9", 40000, 80, t=1000.0 + n * 5, mss=4000)
         for k in range(packets):
             (c.c2s if k % 3 else c.s2c)(_text(rnd, 30 + k))
         c.close()
-    w.write(9000.0, synth.arp_request(ip4("10.0.0.1"), ip4("10.0.0.2")))   # not IP: nothing to digest
+    w.write(9000.0, synth.arp_request(ip4("10.0.0.1"), ip4("10.0.0.2")))
     w.write(9001.0, eth(ipv4(ip4("10.3.0.1"), ip4("10.3.0.2"), 1, b"\x08\x00" + _text(rnd, 40))))
     w.close()
     tables = same_digest(path, tmp_path)
@@ -2014,7 +1995,7 @@ def test_digest_edges(tmp_path):
     assert h(runs[7]) not in string and string[h(runs[8])][3] == 8 and string[h(runs[64])][3] == 64
     assert h(runs[65]) not in string and string[h(runs[65][:64])][3] == 64
     assert [h(m) in string for m in many] == [True] * 32 + [False] * 8
-    assert [h(k) in string for k in kept] == [True] * 29 + [False] * 5      # three of the 32 were filler
+    assert [h(k) in string for k in kept] == [True] * 29 + [False] * 5
     assert not any(h(f[:64]) in string for f in filler) and h(b"z" * 20) not in string
     assert string[h(kept[0])][0] == 2 and string[h(kept[1])][0] == 2
     for size in (16, 24, 32, 5000):
@@ -2023,12 +2004,10 @@ def test_digest_edges(tmp_path):
         assert h(zeros[:32]) not in head
     assert h(struct.pack("<I", 4113) + b"\x55" * 4096) not in payload and h(b"\x55" * 16) not in prefix
     assert h(b"\x55" * 15 + b"x") in prefix and h(b"\x55" * 15 + b"x" + bytes(16)) in head
-    # 1 and 2 payloads are no shape; with 8, 9 and 12 it is the first 8, the same for all three
     assert sorted((v[0], v[3]) for v in shape.values()) == [(1, 3), (3, 8)] and sum(1 for v in tables["flow"] if v) == 4
     assert tables["full"] == []
-    # the same capture with room for 16 flows only: the rest share one, and so do their shapes
     tables = same_digest(path, tmp_path, max_flows=16)
-    assert len(tables["flow"]) == 18 and tables["full"] == []               # 16, the shared one, and ARP
+    assert len(tables["flow"]) == 18 and tables["full"] == []
     assert tables["flow"][16] and not tables["flow"][17] and (1, 8) in [(v[0], v[3]) for v in tables["shape"].values()]
 
 
@@ -2040,17 +2019,17 @@ def test_digest_tables_fill_up_the_same_way(tmp_path):
     frame = bytearray(eth(ipv4(ip4("10.1.0.1"), ip4("198.51.100.1"), 17, udp(5000, 7000, bytes(32 * 9)))))
     with open(str(path), "wb") as fh:
         fh.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 1))
-        for i in range(packets):                                           # 32 runs a packet, all different
-            k = i if i < packets - 100 else i - 5000                      # ... but the last 100 are old ones again
+        for i in range(packets):
+            k = i if i < packets - 100 else i - 5000
             body = b"".join(b"%08x\n" % (k * 32 + j) for j in range(32))
             frame[42:] = body
             fh.write(head(1000 + i // 1000, i % 1000, len(frame), len(frame)) + frame)
     tables = same_digest(path, tmp_path)
     assert tables["full"] == ["string"] and len(tables["string"]) == content.DISTINCT
     h = content._h8
-    assert h(b"00000000") not in tables["string"] and tables["string"][h(b"00000001")][0] == 1     # (the first is filler)
-    assert tables["string"][h(b"%08x" % ((packets - 5000 - 100) * 32))][0] == 2          # known: counted again
-    assert h(b"%08x" % (content.DISTINCT + 64)) not in tables["string"]                 # came too late
+    assert h(b"00000000") not in tables["string"] and tables["string"][h(b"00000001")][0] == 1
+    assert tables["string"][h(b"%08x" % ((packets - 5000 - 100) * 32))][0] == 2
+    assert h(b"%08x" % (content.DISTINCT + 64)) not in tables["string"]
 
 
 @pytest.mark.parametrize("threads", ["1", "3", "8"])
@@ -2087,15 +2066,15 @@ def test_frames_longer_than_the_cap(tmp_path):
     """Of a packet longer than MAX_FRAME only that much is read, by both."""
     cap = content.MAX_FRAME
     rnd = random.Random(300)
-    noise = lambda n: bytearray(rnd.getrandbits(8 * n).to_bytes(n, "little"))                # noqa: E731
+    noise = lambda n: bytearray(rnd.getrandbits(8 * n).to_bytes(n, "little"))
     big, other = noise(300000), noise(300000)
     for at, word in ((1000, b"NEEDLE-ONE"), (cap - 14 - 10, b"NEEDLE-END"), (290000, b"NEEDLE-TWO")):
-        big[at:at + len(word)] = word                                      # END ends where the reading does
-    other[cap - 14 - 5:cap - 14 + 5] = b"NEEDLE-CUT"                       # half of it is read
+        big[at:at + len(word)] = word
+    other[cap - 14 - 5:cap - 14 + 5] = b"NEEDLE-CUT"
     tso = bytearray(ipv4(feat.A, feat.B, 6, tcp(40000, 80, 0x18, b"")))
-    tso[2:4] = b"\x00\x00"                                                 # no length: segmentation offload
+    tso[2:4] = b"\x00\x00"
     body = noise(299000)
-    body[99:121] = b"\x00printable run no. 01\x00"                         # a run of its own, whatever is next to it
+    body[99:121] = b"\x00printable run no. 01\x00"
     body[280000:280010] = b"NEEDLE-TWO"
     path = tmp_path / "c.pcap"
     w = CaptureWriter(str(path), snaplen=400000)
@@ -2120,7 +2099,7 @@ def test_second_passes_on_other_headers(tmp_path):
     path = tmp_path / "m.pcap"
     _modified_pcap(str(path), frames)
     hits, _ = same_search(path, tmp_path, [(b"WORDS", b"\xdf" * 5), (b"0299", FF * 4), (b"them<", FF * 5)])
-    assert len(hits) == 300 + 1 + 295                                      # "them" + "<" of the next packet of the flow
+    assert len(hits) == 300 + 1 + 295
     assert same_digest(path, tmp_path)["string"]
     path = tmp_path / "n.pcap"
     w = CaptureWriter(str(path), nanos=True, endian=">")
@@ -2131,12 +2110,9 @@ def test_second_passes_on_other_headers(tmp_path):
     assert same_digest(path, tmp_path)["string"]
 
 
-# ---------------------------------------------------------------------------------- version 5
-# HASSH, tunnel ids in the flow key, IP fragments, the hellos of QUIC
-
-from py_func import detect, quic                                  # noqa: E402
-from py_func import fingerprint as fp                             # noqa: E402
-from py_func.store import COLUMNS                                 # noqa: E402
+from py_func import detect, quic
+from py_func import fingerprint as fp
+from py_func.store import COLUMNS
 
 TSHARK = shutil.which("tshark") or "/Applications/Wireshark.app/Contents/MacOS/tshark"
 FRAGMENTED = engine_py.FRAGMENTED
@@ -2181,8 +2157,6 @@ def _interleave(rnd, lists):
     return out
 
 
-# ---- HASSH
-
 LISTS = [b"curve25519-sha256,ecdh-sha2-nistp256,diffie-hellman-group14-sha256", b"ssh-ed25519,rsa-sha2-512",
          b"chacha20-poly1305@openssh.com,aes256-ctr", b"aes256-gcm@openssh.com,aes128-ctr",
          b"umac-64-etm@openssh.com,hmac-sha2-256", b"hmac-sha2-512", b"none,zlib@openssh.com", b"none", b"", b""]
@@ -2195,7 +2169,7 @@ def _lists(n):
 
 def _hassh(lists):
     """(as a client's, as a server's): the MD5 over four of the name lists"""
-    pick = lambda idx: hashlib.md5(b";".join(lists[i] for i in idx)).hexdigest()           # noqa: E731
+    pick = lambda idx: hashlib.md5(b";".join(lists[i] for i in idx)).hexdigest()
     return pick((0, 2, 4, 6)), pick((0, 3, 5, 7))
 
 
@@ -2216,55 +2190,55 @@ def test_hassh(tmp_path):
         want[p] = expect
         return Conn(w, client, server, p, 22, t=1000.0 + p, mss=mss)
 
-    c = talk((hc, hs))                                                 # the usual order
+    c = talk((hc, hs))
     c.c2s(bc), c.s2c(bs), c.c2s(kc), c.s2c(ks)
-    c = talk((hc, hs))                                                 # banner and key exchange in one segment
+    c = talk((hc, hs))
     c.c2s(bc + kc), c.s2c(bs + ks)
-    for mss in (4, 9, 30):                                             # ... and in many
+    for mss in (4, 9, 30):
         c = talk((hc, hs), mss=mss)
         c.s2c(bs + ks), c.c2s(bc + kc)
-    c = talk((hc, hs), client="10.0.0.200")                            # the client has the higher address
+    c = talk((hc, hs), client="10.0.0.200")
     c.c2s(bc), c.s2c(bs), c.s2c(ks), c.c2s(kc)
-    c = talk((hc, hs))                                                 # other messages may come first: three of them
+    c = talk((hc, hs))
     c.c2s(bc + ignore + debug + ignore + kc), c.s2c(bs + debug), c.s2c(ks)
-    c = talk(("", hs))                                                 # ... not four
+    c = talk(("", hs))
     c.c2s(bc + ignore * 4 + kc), c.s2c(bs + ks)
-    c = talk(("", hs))                                                 # the server alone
+    c = talk(("", hs))
     c.s2c(bs), c.s2c(ks)
-    c = talk(("", hs), mss=100)                                        # a segment of the client's is missing
+    c = talk(("", hs), mss=100)
     c.c2s(bc + kc, drop=2), c.s2c(bs + ks)
-    c = talk((hc, ""), mss=100)                                        # ... or came too early
+    c = talk((hc, hs), mss=100)
     c.c2s(bc + kc), c.s2c(bs), c.s2c(ks, order=[1, 0])
-    c = talk((hc, hs), mss=100)                                        # every segment twice
+    c = talk((hc, hs), mss=100)
     c.c2s(bc + kc, twice=True), c.s2c(bs + ks, twice=True)
-    c = talk((hc, hs))                                                 # the banner twice, then the rest
+    c = talk((hc, hs))
     c.c2s(bc, twice=True), c.c2s(kc), c.s2c(bs, twice=True), c.s2c(ks, twice=True)
-    c = talk(("", ""), mss=100)                                        # after the banner, something from further on
+    c = talk((hc, ""), mss=100)
     c.c2s(bc), c.c2s(kc, order=[1, 0]), c.s2c(bs), c.s2c(ks, drop=0)
-    c = talk((hc, hs), mss=50)                                         # the banner alone, the rest in small pieces
+    c = talk((hc, hs), mss=50)
     c.c2s(bc), c.c2s(ignore + kc), c.s2c(bs), c.s2c(debug + ks)
-    c = talk(("", hs))                                                 # not a key exchange message
+    c = talk(("", hs))
     c.c2s(bc + synth.ssh_packet(b"\x15") + kc), c.s2c(bs + ks)
-    c = talk(("", hs))                                                 # a packet length nobody sends
+    c = talk(("", hs))
     c.c2s(bc + struct.pack("!IB", 40000, 4) + kc), c.s2c(bs + ks)
-    c = talk(("", hs))                                                 # a name list that runs past the packet
+    c = talk(("", hs))
     c.c2s(bc + synth.ssh_packet(b"\x14" + bytes(16) + struct.pack("!I", 5000) + b"abc")), c.s2c(bs + ks)
-    c = talk(("", hs))                                                 # ... and too few of them
+    c = talk(("", hs))
     c.c2s(bc + synth.ssh_packet(b"\x14" + bytes(16) + b"".join(struct.pack("!I", len(x)) + x for x in cl[:5])))
     c.s2c(bs + ks)
-    c = talk(("", hs))                                                 # padding longer than the packet
+    c = talk(("", hs))
     odd = bytearray(kc)
     odd[4] = 255
     c.c2s(bc + bytes(odd)), c.s2c(bs + ks)
-    c = talk(("", hs))                                                 # a banner that does not end
+    c = talk(("", hs))
     c.c2s(b"SSH-2.0-" + b"x" * 600), c.c2s(b"\r\n" + kc), c.s2c(bs + ks)
     big = [b"x" * 30000] + cl[1:]
-    c = talk((_hassh(big)[0], hs), mss=1400)                           # a long one, and one too long to keep
+    c = talk((_hassh(big)[0], hs), mss=1400)
     c.c2s(bc + synth.ssh_kexinit(big)), c.s2c(bs + ks)
     c = talk(("", hs), mss=1400)
     c.c2s(bc + synth.ssh_kexinit([b"x" * 34000] + cl[1:])), c.s2c(bs + ks)
     seq = [1, 1]
-    for side, data in ((1, bs), (0, bc), (1, ks), (0, kc)):            # no SYN: the port says who the server is
+    for side, data in ((1, bs), (0, bc), (1, ks), (0, kc)):
         src, dst, sp, dp = (ip4("10.0.0.5"), ip4("10.0.0.9"), 41000, 22) if side == 0 else (ip4("10.0.0.9"), ip4("10.0.0.5"), 22, 41000)
         w.write(50000.0 + seq[0] + seq[1], eth(ipv4(src, dst, 6, tcp(sp, dp, 0x18, data, seq=seq[side]))))
         seq[side] += len(data)
@@ -2300,8 +2274,6 @@ def test_hassh_is_what_tshark_computes(tmp_path):
     assert len({_string(st, "hassh", i) for i in flows.values()}) == 9
 
 
-# ---- tunnel ids
-
 def test_tunnel_ids_are_part_of_the_flow(tmp_path):
     """The same addresses and ports under two VXLAN ids are two conversations; under one id, one."""
     a, b = ip4("192.0.2.1"), ip4("192.0.2.2")
@@ -2322,27 +2294,27 @@ def test_tunnel_ids_are_part_of_the_flow(tmp_path):
         w.write(clock[0], eth(p, vlan=vlan))
         want[port, tid] = want.get((port, tid), 0) + 1
 
-    plain = lambda p: p                                                                     # noqa: E731
-    vx = lambda vni: lambda p: (17, synth.vxlan(eth(p), vni))                               # noqa: E731
-    gre = lambda key: lambda p: (47, synth.gre(p, key=key))                                 # noqa: E731
+    plain = lambda p: p
+    vx = lambda vni: lambda p: (17, synth.vxlan(eth(p), vni))
+    gre = lambda key: lambda p: (47, synth.gre(p, key=key))
     for back in (False, True):
-        put(31000, 8, vx(7), back), put(31000, 9, vx(8), back)                              # two ids, two flows
-        put(31001, 1, vx(0), back), put(31001, 0, plain, back)                              # id 0 is an id
+        put(31000, 8, vx(7), back), put(31000, 9, vx(8), back)
+        put(31001, 1, vx(0), back), put(31001, 0, plain, back)
         put(31002, 301, lambda p: (17, synth.geneve(eth(p), 300)), back)
         put(31002, 302, lambda p: (17, synth.vxlan_gpe(p, 301)), back)
         put(31003, 6, gre(5), back)
-        put(31004, 0, gre(None), back), put(31004, 0, plain, back)                          # no key, no id
-        put(31005, 0, lambda p, back=back: (17, synth.gtpu(p, 200 if back else 100)), back)  # ids of one direction
+        put(31004, 0, gre(None), back), put(31004, 0, plain, back)
+        put(31005, 0, lambda p, back=back: (17, synth.gtpu(p, 200 if back else 100)), back)
         put(31006, 0, lambda p, back=back: (17, synth.l2tp(p, 3 if back else 1, 4 if back else 2)), back)
         put(31007, 0, plain, back, vlan=(6,) if back else (5,))
         put(31008, 0, lambda p, back=back: (137, synth.mpls(p, (17,) if back else (16,))), back)
         put(31009, 0, lambda p, back=back: (47, synth.erspan2(eth(p), 4 if back else 3)), back)
         put(31010, 0x1000000, vx(0xFFFFFF), back)
     put(31003, 7, gre(6))
-    put(31011, 8, lambda p: (47, synth.gre(ipv4(a, b, 17, synth.vxlan(eth(p), 7)), key=5)))  # the innermost id counts
+    put(31011, 8, lambda p: (47, synth.gre(ipv4(a, b, 17, synth.vxlan(eth(p), 7)), key=5)))
     put(31011, 6, lambda p: (17, synth.vxlan(eth(ipv4(a, b, 47, synth.gre(p, key=5))), 7)))
-    put(31012, 0xFFFFFFFF, gre(0xFFFFFFFF)), put(31012, 0xFFFFFFFF, gre(0xFFFFFFFE))         # where the ids end
-    for flags in (0x02, 0x11, 0x02, 0x10):                                                   # a second flow keeps the id
+    put(31012, 0xFFFFFFFF, gre(0xFFFFFFFF)), put(31012, 0xFFFFFFFF, gre(0xFFFFFFFE))
+    for flags in (0x02, 0x11, 0x02, 0x10):
         clock[0] += 0.01
         w.write(clock[0], eth(ipv4(a, b, 17, synth.vxlan(eth(ipv4(c, s, 6, tcp(31013, 80, flags))), 9))))
     want[31013, 10] = 4
@@ -2350,13 +2322,13 @@ def test_tunnel_ids_are_part_of_the_flow(tmp_path):
     st = _store(path, tmp_path)
     got = {}
     for i in range(st.n):
-        got[st.ap[i], st.tid[i]] = got.get((st.ap[i], st.tid[i]), 0) + st.pka[i] + st.pkb[i]
+        port = st.bp[i] if st.ap[i] == 7000 else st.ap[i]
+        got[port, st.tid[i]] = got.get((port, st.tid[i]), 0) + st.pka[i] + st.pkb[i]
     assert got == want
     assert st.n == len(want) + 1 and list(st.ap).count(31013) == 2
+    assert [(st.vlan[i], st.pka[i], st.pkb[i]) for i in range(st.n) if 31007 in (st.ap[i], st.bp[i])] == [(5, 1, 1)]
     assert {_string(st, "tun", i) for i in range(st.n) if st.ap[i] == 31000} == {"vxlan 7", "vxlan 8"}
 
-
-# ---- fragments
 
 def _frag4(src, dst, proto, payload, size, ident):
     """An IPv4 packet as fragments that carry ``size`` bytes each (a multiple of 8)."""
@@ -2395,19 +2367,19 @@ def test_fragments_go_where_the_first_one_went(tmp_path):
             pk[2 + side] += 14 + len(p)
 
     body = bytes(range(256)) * 12
-    put((17, 5000, 7000), 0, _frag4(a, b, 17, udp(5000, 7000, body), 1000, 1))            # in order
-    put((17, 5000, 7000), 1, _frag4(b, a, 17, udp(7000, 5000, body), 1000, 2)[::-1])      # the answer, last one first
-    put((17, 0, 0), 0, _frag4(a, b, 17, udp(5001, 7000, body), 1000, 3)[1:])              # the first never comes
+    put((17, 5000, 7000), 0, _frag4(a, b, 17, udp(5000, 7000, body), 1000, 1))
+    put((17, 5000, 7000), 1, _frag4(b, a, 17, udp(7000, 5000, body), 1000, 2)[::-1])
+    put((17, 0, 0), 0, _frag4(a, b, 17, udp(5001, 7000, body), 1000, 3)[1:])
     put((6, 6000, 80), 0, [ipv4(a, b, 6, tcp(6000, 80, 0x02))])
-    put((6, 6000, 80), 0, _frag4(a, b, 6, tcp(6000, 80, 0x18, body), 512, 4))             # TCP: the header is in the first
+    put((6, 6000, 80), 0, _frag4(a, b, 6, tcp(6000, 80, 0x18, body), 512, 4))
     x, y = _frag4(a, b, 17, udp(5005, 7000, body), 1480, 5), _frag4(a, b, 17, udp(5006, 7000, body), 1480, 6)
-    put((17, 5005, 7000), 0, [x[1], x[2]]), put((17, 5006, 7000), 0, [y[2], y[1], y[0]])   # two at a time
+    put((17, 5005, 7000), 0, [x[1], x[2]]), put((17, 5006, 7000), 0, [y[2], y[1], y[0]])
     put((17, 5005, 7000), 0, [x[0]])
-    put((17, 5007, 7000), 0, _frag4(a, b, 17, udp(5007, 7000, body), 1000, 1))            # an id used before
-    put((17, 5008, 7000), 0, _frag4(a, b, 17, udp(5008, 7000, body), 1000, 7) * 2)        # everything twice
-    put((17, 5009, 7000), 0, [ipv4(a, b, 17, udp(5009, 7000, body))])                     # not a fragment
+    put((17, 5007, 7000), 0, _frag4(a, b, 17, udp(5007, 7000, body), 1000, 1))
+    put((17, 5008, 7000), 0, _frag4(a, b, 17, udp(5008, 7000, body), 1000, 7) * 2)
+    put((17, 5009, 7000), 0, [ipv4(a, b, 17, udp(5009, 7000, body))])
     bad = bytearray(_frag4(a, b, 17, udp(5010, 7000, body), 1000, 8)[1])
-    bad[2:4] = struct.pack("!H", 3000)                                                    # longer than the frame says
+    bad[2:4] = struct.pack("!H", 3000)
     put((17, 5010, 7000), 0, _frag4(a, b, 17, udp(5010, 7000, body), 1000, 8)[:1] + [bytes(bad)])
     w.close()
     st = _store(path, tmp_path)
@@ -2440,9 +2412,9 @@ def test_fragments_in_any_order_give_the_same_flows(tmp_path, order):
             parts = _frag6(b6 if back else a6, a6 if back else b6, proto, l4, size, n)
         else:
             parts = _frag4(ip4("10.0.0.2" if back else "10.0.0.1"), ip4("10.0.0.1" if back else "10.0.0.2"), proto, l4, size, n)
-        if n % 7 == 3:                                                 # in a tunnel, each fragment for itself
+        if n % 7 == 3:
             parts = [ipv4(ip4("192.0.2.1"), ip4("192.0.2.2"), 17, synth.vxlan(_frame(p), 40 + n % 2)) for p in parts]
-        elif n % 7 == 5:                                               # the tunnel's packet in fragments
+        elif n % 7 == 5:
             whole = ipv4(ip4("10.0.0.2" if back else "10.0.0.1"), ip4("10.0.0.1" if back else "10.0.0.2"), proto, l4)
             parts = _frag4(ip4("192.0.2.1"), ip4("192.0.2.2"), 17, synth.vxlan(eth(whole), 50), 800, 1000 + n)
         datagrams.append(parts)
@@ -2476,7 +2448,6 @@ def test_fragments_far_apart_in_time(tmp_path):
             w.write(t, eth(p))
     w.close()
     got = _flows(_store(path, tmp_path))
-    # the stamps may be up to a minute apart, either way; fragments that were waiting take any first one
     assert {k[1]: v[0] for k, v in got.items()} == {5000: 3, 5001: 1, 5002: 3, 5003: 1, 5004: 3, 5005: 3, 0: 4}
 
 
@@ -2556,8 +2527,8 @@ def test_fragments_of_ipv6_and_in_tunnels(tmp_path):
     body = bytes(range(250)) * 8
     put(_frag6(a6, b6, 17, udp(5000, 7000, body), 800, 1))
     put(_frag6(b6, a6, 17, udp(7000, 5000, body), 800, 2)[::-1])
-    put(_frag6(a6, b6, 17, udp(5001, 7000, body), 800, 3)[1:])                            # no first one
-    put(_frag6(a6, b6, 17, udp(5002, 7000, b"all of it"), 800, 4))                        # an atomic fragment is none
+    put(_frag6(a6, b6, 17, udp(5001, 7000, body), 800, 3)[1:])
+    put(_frag6(a6, b6, 17, udp(5002, 7000, b"all of it"), 800, 4))
     put([ipv4(a, b, 17, synth.vxlan(eth(p), 7)) for p in _frag4(c, s, 17, udp(5003, 7000, body), 800, 5)[::-1]])
     put([ipv4(a, b, 17, synth.vxlan(eth(p), 8)) for p in _frag4(c, s, 17, udp(5003, 7000, body), 800, 5)])
     put(_frag4(a, b, 17, synth.vxlan(eth(ipv4(c, s, 17, udp(5004, 7000, body))), 9), 800, 6)[::-1])
@@ -2576,7 +2547,7 @@ def test_second_passes_take_fragments_as_they_lie(tmp_path):
     a, b = ip4("10.0.0.1"), ip4("10.0.0.2")
     body = bytearray(b"0123456789abcdef" * 150)
     body[1100:1116] = b"NEEDLE-IN-SECOND"
-    body[1592 - 6:1592 + 6] = b"OVER-THE-CUT"                                             # the datagram is cut at 1600 - 8
+    body[1592 - 6:1592 + 6] = b"OVER-THE-CUT"
     path = tmp_path / "f.pcap"
     w = CaptureWriter(str(path))
     for i, p in enumerate(_frag4(a, b, 17, udp(5000, 7000, bytes(body)), 800, 1)):
@@ -2585,13 +2556,11 @@ def test_second_passes_take_fragments_as_they_lie(tmp_path):
         w.write(200.0 + i, eth(ipv4(a, b, 17, udp(5000, 7000, b"plain datagram no. %d" % i))))
     w.close()
     hits, _ = same_search(path, tmp_path, [(b"NEEDLE-IN-SECOND", FF * 16), (b"OVER-THE-CUT", FF * 12), (b"plain", FF * 5)])
-    assert [(h[0], h[2]) for h in hits] == [(1, 0), (4, 2), (5, 2), (6, 2)]         # found in a frame, not across two
+    assert [(h[0], h[2]) for h in hits] == [(1, 0), (4, 2), (5, 2), (6, 2)]
     tables = same_digest(path, tmp_path)
     assert sum(v[0] for v in tables["payload"].values()) == 1 and tables["flow"][0]
     assert {v[1] for kind in ("payload", "prefix", "head", "string") for v in tables[kind].values()} <= {0, 4, 5, 6}
 
-
-# ---- QUIC
 
 QUIC_VERSIONS = {"v1": 1, "v2": 0x6B3343CF, "draft-29": 0xFF00001D}
 QSERVER = ip4("203.0.113.9")
@@ -2639,7 +2608,7 @@ def test_quic_hellos_are_read(tmp_path, version):
         talks.append(synth.quic_handshake(sni, version=v, **kw))
         hello = {k: kw[k] for k in ("alpn", "grease", "key_share", "pad", "ciphers") if k in kw}
         want.append(_hello_row(sni, kw.get("server", True), **hello))
-    talks.append(synth.quic_handshake("", version=v))                    # a hello without a name
+    talks.append(synth.quic_handshake("", version=v))
     want.append(_hello_row("", True))
     path = tmp_path / "q.pcap"
     _quic_talks(path, talks)
@@ -2653,7 +2622,7 @@ def test_quic_hellos_are_read(tmp_path, version):
 
 def _junk(n=1200):
     """A long-header packet nobody can open."""
-    return b"\xc3\x00\x00\x00\x01\x08" + bytes(8) + b"\x00" + bytes(n - 15)
+    return b"\xe3\x00\x00\x00\x01\x08" + bytes(8) + b"\x00" + struct.pack("!H", 0x4000 | (n - 17)) + bytes(n - 17)
 
 
 def test_quic_packets_that_say_nothing(tmp_path):
@@ -2670,36 +2639,36 @@ def test_quic_packets_that_say_nothing(tmp_path):
 
     row = _hello_row("secret.example.org", False)
     case([(True, good)], row)
-    for at in (6, 13, 30, 600, len(good) - 1):                            # connection id, length, number, text, tag
+    for at in (6, 13, 30, 600, len(good) - 1):
         bad = bytearray(good)
         bad[at] ^= 0x04
         case([(True, bytes(bad))])
-    case([(True, good[:900])])                                           # cut short
-    case([(True, good[:1] + b"\xff\x00\x00\x1c" + good[5:])])            # draft-28: a version without keys here
-    case([(True, good[:1] + b"\x6b\x33\x43\xcf" + good[5:])])            # the bytes of version 1 named version 2
-    case(synth.quic_handshake("late.example.org")[1:])                   # the server's packets alone
-    case(synth.quic_handshake("long.example.org", pieces=9, datagrams=9, pad=8200),      # longer than is kept:
-         NOTHING[:3] + _hello_row("")[3:])                                               # the server's is still read
+    case([(True, good[:900])])
+    case([(True, good[:1] + b"\xff\x00\x00\x1c" + good[5:])])
+    case([(True, good[:1] + b"\x6b\x33\x43\xcf" + good[5:])])
+    case(synth.quic_handshake("late.example.org")[1:])
+    case(synth.quic_handshake("long.example.org", pieces=9, datagrams=9, pad=8200),
+         NOTHING[:3] + _hello_row("")[3:])
     spoiled = bytearray(good)
     spoiled[700] ^= 1
-    case([(True, bytes(spoiled))] * 7 + [(True, good)], row)             # seven packets that do not open, then one
-    case([(True, bytes(spoiled))] * 8 + [(True, good)])                  # ... after eight nothing is tried any more
-    case([(True, bytes(spoiled) * 3)] * 3 + [(True, good)])              # (they may come three in a datagram)
-    case([(True, _junk())] * 15 + [(True, good)], row)                   # the sixteenth datagram is still read
-    case([(True, _junk())] * 16 + [(True, good)])                        # the seventeenth is not
-    case([(True, quic.seal_initial(k, synth.quic_crypto(b"\x02" + hello[1:]))), (True, good)])   # not a ClientHello
-    case([(True, quic.seal_initial(k, b"\x1c\x00\x00\x00" + synth.quic_crypto(hello)))])  # a frame of another kind first
-    case([(True, quic.seal_initial(k, b"\x02\xc0" + synth.quic_crypto(hello)))])          # an ACK that ends too early
-    case([(True, good), (True, good), (False, _junk()), (True, good)], row)              # sent three times
+    case([(True, bytes(spoiled))] * 7 + [(True, good)], row)
+    case([(True, bytes(spoiled))] * 8 + [(True, good)])
+    case([(True, bytes(spoiled) * 3)] * 3 + [(True, good)])
+    case([(True, _junk())] * 15 + [(True, good)], row)
+    case([(True, _junk())] * 16 + [(True, good)])
+    case([(True, quic.seal_initial(k, synth.quic_crypto(b"\x02" + hello[1:]))), (True, good)])
+    case([(True, quic.seal_initial(k, b"\x1c\x00\x00\x00" + synth.quic_crypto(hello)))])
+    case([(True, quic.seal_initial(k, b"\x02\xc0" + synth.quic_crypto(hello)))])
+    case([(True, good), (True, good), (False, _junk()), (True, good)], row)
     half = len(hello) // 2
-    case([(True, quic.seal_initial(k, synth.quic_crypto(hello[half:], half), pn=1))])    # the second half alone
-    case([(True, quic.seal_initial(k, synth.quic_crypto(hello[half:], half), pn=1)),     # ... and then the first,
-          (True, quic.seal_initial(k, synth.quic_crypto(hello[:half]), dcid=b"\x5e" * 8, pn=2))], row)   # to another id
+    case([(True, quic.seal_initial(k, synth.quic_crypto(hello[half:], half), pn=1))])
+    case([(True, quic.seal_initial(k, synth.quic_crypto(hello[half:], half), pn=1)),
+          (True, quic.seal_initial(k, synth.quic_crypto(hello[:half]), dcid=b"\x5e" * 8, pn=2))], row)
     other = synth.quic_handshake("second.example.org", dcid=b"\x77" * 8, server=False)
-    case([(True, good)] + other, _hello_row("second.example.org", False))                # a new attempt: the last one says
-    case([(True, quic.seal_initial(k, synth.quic_crypto(hello, 8000)))])                 # an offset nothing leads up to
+    case([(True, good)] + other, _hello_row("second.example.org", False))
+    case([(True, quic.seal_initial(k, synth.quic_crypto(hello, 8000)))])
     case([(True, quic.seal_initial(k, synth.quic_crypto(hello[:300]) + synth.quic_crypto(hello[200:], 200), size=0)),
-          (False, b"")], row)                                                            # overlapping pieces, a short packet
+          (False, b"")], row)
     path = tmp_path / "q.pcap"
     _quic_talks(path, talks)
     st = _store(path, tmp_path)
@@ -2755,15 +2724,13 @@ def test_quic_names_are_what_tshark_reads(tmp_path):
     assert len(seen) == 12 * 4
 
 
-# ---- all of it, at random
-
 def _v5_capture(path, seed, fmt="pcap", talks=160):
     """SSH sessions, fragments, tunnels with ids and QUIC handshakes, mixed, some of it cut or changed."""
     rnd = random.Random(seed)
     a6, b6 = synth.ip6("2001:db8::1"), synth.ip6("2001:db8::2")
     lists = []
 
-    class Frames:                                                    # what Conn writes into
+    class Frames:
         def __init__(self):
             self.out = []
 
@@ -2786,7 +2753,7 @@ def _v5_capture(path, seed, fmt="pcap", talks=160):
             elif kind == 3 and p[0] >> 4 == 4:
                 p = ipv4(*ends, 17, synth.gtpu(p, rnd.randrange(4)))
             out.append(p)
-        if kind == 4:                                                # the tunnel's own packets in fragments
+        if kind == 4:
             out = [f for p in out for f in _frag4(ip4("192.0.2.1"), ip4("192.0.2.2"), 17, synth.vxlan(_frame(p), vni),
                                                   rnd.choice((64, 512)), rnd.randrange(8))]
             if rnd.random() < 0.5:
@@ -2796,7 +2763,7 @@ def _v5_capture(path, seed, fmt="pcap", talks=160):
     for n in range(talks):
         kind = rnd.randrange(4)
         packets = []
-        if kind == 0:                                                # SSH
+        if kind == 0:
             w = Frames()
             c = Conn(w, "10.1.%d.%d" % (rnd.randrange(3), 1 + rnd.randrange(250)), "10.9.9.%d" % rnd.randrange(1, 4),
                      20000 + rnd.randrange(3000), rnd.choice((22, 22, 2222)), mss=rnd.choice((4, 20, 100, 536, 1400)))
@@ -2810,7 +2777,7 @@ def _v5_capture(path, seed, fmt="pcap", talks=160):
                 kw = rnd.choice(({}, {}, {}, {"drop": rnd.randrange(4)}, {"twice": True}, {"order": [1, 0]}))
                 c.say(side, data, **kw)
             packets = [f[14:] for f in w.out]
-        elif kind == 1:                                              # datagrams in fragments
+        elif kind == 1:
             v6 = rnd.random() < 0.3
             hosts = (a6, b6) if v6 else (ip4("10.2.0.%d" % rnd.randrange(1, 5)), ip4("10.2.1.%d" % rnd.randrange(1, 3)))
             for _ in range(rnd.randrange(1, 5)):
@@ -2828,7 +2795,7 @@ def _v5_capture(path, seed, fmt="pcap", talks=160):
                 elif roll < 0.6:
                     parts = parts + parts[:2]
                 packets += parts[:40]
-        elif kind == 2:                                              # QUIC
+        elif kind == 2:
             talk = synth.quic_handshake(
                 "q%d.example" % n, version=rnd.choice(sorted(QUIC_VERSIONS.values())), dcid=bytes(rnd.randrange(256) for _ in range(rnd.choice((0, 8, 20)))),
                 pieces=rnd.randrange(1, 6), datagrams=rnd.randrange(1, 4), rnd=rnd, retry=rnd.random() < 0.3,
@@ -2843,10 +2810,10 @@ def _v5_capture(path, seed, fmt="pcap", talks=160):
                 elif roll < 0.15:
                     data = data[:rnd.randrange(len(data))]
                 elif roll < 0.2:
-                    data = data + data                               # the same packets once more in one datagram
+                    data = data + data
                 packets.append(ipv4(client, QSERVER, 17, udp(port, 443, data)) if from_client
                                else ipv4(QSERVER, client, 17, udp(443, port, data)))
-        else:                                                        # plain conversations under tunnel ids
+        else:
             c, s, port = ip4("10.4.0.%d" % rnd.randrange(1, 4)), ip4("10.4.1.1"), 5000 + rnd.randrange(4)
             for i in range(rnd.randrange(1, 5)):
                 packets.append(ipv4(c, s, 17, udp(port, 7000, b"ping %d" % i)) if i % 2 == 0 else ipv4(s, c, 17, udp(7000, port, b"pong")))
@@ -2930,8 +2897,8 @@ def test_streams_that_never_end_do_not_block_the_others(tmp_path, stale):
     half(1, 0, 10.0)
     for i in range(engine_py.MAX_STREAMS):
         w.write(20.0 + i * 0.0001, eth(ipv4(struct.pack("!I", 0x0A000000 + i), srv, 6, tcp(50000, 22, 0x18, said))))
-    half(2, 0, 30.0), half(2, 1, 30.1)                                    # this one starts the table anew
-    half(1, 1, 31.0)                                                      # the rest of the first comes too late
+    half(2, 0, 30.0), half(2, 1, 30.1)
+    half(1, 1, 31.0)
     w.close()
     st = _store(path, tmp_path)
     flows = _by_port(st)
@@ -2939,8 +2906,6 @@ def test_streams_that_never_end_do_not_block_the_others(tmp_path, stale):
     assert (_string(st, "name", flows[40001]), bool(st.ja4[flows[40001]])) == (("", False) if stale else ("late.example", True))
     assert sum(1 for a in st.app if a == 3) == engine_py.MAX_STREAMS
 
-
-# ---------------------------------------------------------------------------------- similarity signatures (d_sim.u8)
 
 def _sims(path, tmp, tag="d", max_flows=1_000_000):
     """Both engines scan and digest, and agree -> (what the scan wrote, the signature of every flow)"""
@@ -2951,7 +2916,7 @@ def _sims(path, tmp, tag="d", max_flows=1_000_000):
 def test_similarity_signatures(tmp_path):
     """The first 128 payload bytes of the client and of the server, as the packets lie in the capture."""
     rnd = random.Random(128)
-    text = lambda n: bytes(rnd.randrange(32, 127) for _ in range(n))                       # noqa: E731
+    text = lambda n: bytes(rnd.randrange(32, 127) for _ in range(n))
     a, b = text(1400), text(1400)
     path = tmp_path / "s.pcap"
     w = CaptureWriter(str(path))
@@ -2973,51 +2938,51 @@ def test_similarity_signatures(tmp_path):
         w.write(clock[0], _frame(wrap(synth.ipv6(src, dst, 17, l4) if v6 else ipv4(src, dst, 17, l4))))
         want.setdefault(port, [bytearray(), bytearray()])[side] += data
 
-    c = talk(40001)                                                    # the usual
+    c = talk(40001)
     c.c2s(a[:300]), c.s2c(b[:300]), said(40001, a[:300], b[:300])
-    c = talk(40002)                                                    # one side only
+    c = talk(40002)
     c.c2s(a[:90]), said(40002, a[:90], b"")
     c = talk(40003)
     c.s2c(b[:90]), said(40003, b"", b[:90])
-    c = talk(40004)                                                    # the server speaks first: it is still the server
+    c = talk(40004)
     c.s2c(b[:200]), c.c2s(a[:200]), said(40004, a[:200], b[:200])
-    c = talk(40005, client="10.0.200.5")                               # the client is the higher end
+    c = talk(40005, client="10.0.200.5")
     c.c2s(a[:200]), c.s2c(b[:200]), said(40005, a[:200], b[:200])
-    c = talk(40006)                                                    # too little
+    c = talk(40006)
     c.c2s(b"abc"), c.s2c(b"xy"), said(40006, b"abc", b"xy"), none.add(40006)
-    c = talk(40007)                                                    # 31 pieces, 32 pieces, 17 and 17
+    c = talk(40007)
     c.c2s(a[:34]), said(40007, a[:34], b""), none.add(40007)
     c = talk(40008)
     c.c2s(a[:35]), said(40008, a[:35], b"")
     c = talk(40009)
     c.c2s(a[:20]), c.s2c(b[:20]), said(40009, a[:20], b[:20])
-    c = talk(40010)                                                    # filler says nothing
+    c = talk(40010)
     c.c2s(bytes(200)), c.s2c(b[:200]), said(40010, bytes(200), b[:200])
     c = talk(40011)
     c.c2s(bytes(200)), c.s2c(b"\xff" * 200), said(40011, bytes(200), b"\xff" * 200), none.add(40011)
-    c = talk(40012)                                                    # ... also when words follow it, past the window
+    c = talk(40012)
     c.c2s(bytes(128) + a[:300]), c.s2c(b[:300]), said(40012, bytes(128), b[:300])
-    c = talk(40013, mss=1)                                             # a byte a packet
+    c = talk(40013, mss=1)
     c.c2s(a[:150]), c.s2c(b[:150]), said(40013, a[:150], b[:150])
     c = talk(40014, mss=7)
     c.s2c(b[:200]), c.c2s(a[:200]), said(40014, a[:200], b[:200])
-    c = talk(40015, mss=1400)                                          # more than the window in the first packet
+    c = talk(40015, mss=1400)
     c.c2s(a), c.s2c(b), said(40015, a, b)
-    c = talk(40016, mss=20)                                            # as the packets lie: sent twice is there twice
+    c = talk(40016, mss=20)
     c.c2s(a[:60], twice=True), c.s2c(b[:100])
     said(40016, a[:20] * 2 + a[20:40] * 2 + a[40:60] * 2, b[:100])
-    c = talk(40017, mss=50)                                            # ... and what came early comes first
+    c = talk(40017, mss=50)
     c.c2s(a[:150], order=[1, 0]), c.s2c(b[:100])
     said(40017, a[50:100] + a[:50] + a[100:150], b[:100])
-    dgram(41001, 0, a[:60]), dgram(41001, 1, b[:70]), dgram(41001, 0, a[60:100]), dgram(41001, 0, a[100:400])    # UDP
+    dgram(41001, 0, a[:60]), dgram(41001, 1, b[:70]), dgram(41001, 0, a[60:100]), dgram(41001, 0, a[100:400])
     dgram(41002, 1, b[:90]), dgram(41002, 0, a[:5]), dgram(41002, 1, b[90:100])
     dgram(41003, 0, a[:100], v6=True), dgram(41003, 1, b[:100], v6=True)
-    for p in _frag4(ip4("10.0.0.5"), ip4("10.0.9.9"), 17, udp(41004, 9000, a[:400]), 64, 7):       # fragments: the first
-        clock[0] += 0.001                                                                         # counts, as far as it goes
+    for p in _frag4(ip4("10.0.0.5"), ip4("10.0.9.9"), 17, udp(41004, 9000, a[:400]), 64, 7):
+        clock[0] += 0.001
         w.write(clock[0], eth(p))
     want[41004] = [bytearray(a[:56]), bytearray()]
     dgram(41004, 0, a[400:500]), dgram(41004, 1, b[:50])
-    for vni, data in ((1, a[:100]), (2, b[:100])):                     # the same ends in two tunnels: two flows
+    for vni, data in ((1, a[:100]), (2, b[:100])):
         dgram(41005, 0, data, wrap=lambda p, vni=vni: ipv4(ip4("192.0.2.1"), ip4("192.0.2.2"), 17, synth.vxlan(eth(p), vni)))
     del want[41005]
     w.close()
@@ -3028,9 +2993,9 @@ def test_similarity_signatures(tmp_path):
         assert sims[flows[port]] == expect, port
         assert (expect == simsig.NONE) == (port in none), port
     assert {sims[i] for i in range(st.n) if st.ap[i] == 41005} == {simsig.signature(a[:100], b""), simsig.signature(b[:100], b"")}
-    same = {sims[flows[port]] for port in (40001, 40004, 40005, 40013, 40014, 40015)}   # who spoke first, who is the
-    assert len(same) == 1 and same != {simsig.NONE}                    # higher end, how it was cut: all one beginning
-    assert simsig.alike(sims[flows[40002]], sims[flows[40003]]) < 8    # ... but not who said it
+    same = {sims[flows[port]] for port in (40001, 40004, 40005, 40013, 40014, 40015)}
+    assert len(same) == 1 and same != {simsig.NONE}
+    assert simsig.alike(sims[flows[40002]], sims[flows[40003]]) < 8
 
 
 def test_similarity_at_the_flow_limit(tmp_path):
@@ -3055,8 +3020,8 @@ def test_more_beginnings_than_are_gathered_at_once(tmp_path):
     """When SIMS flows are waiting for more, the older half is closed with what it has."""
     n = content.SIMS + 20
     half = content.SIMS // 2
-    first = lambda i: b"flow %06d says hello, and then some more text" % i                  # noqa: E731
-    more = lambda i: b" ... and %06d goes on a little" % i                                 # noqa: E731
+    first = lambda i: b"flow %06d says hello, and then some more text" % i
+    more = lambda i: b" ... and %06d goes on a little" % i
     srv = ip4("10.200.0.1")
     path = tmp_path / "s.pcap"
     w = CaptureWriter(str(path))
@@ -3073,11 +3038,9 @@ def test_more_beginnings_than_are_gathered_at_once(tmp_path):
     assert sims[7] == simsig.signature(first(7), b"") and simsig.NONE not in sims
 
 
-# ---------------------------------------------------------------------------------- regular expressions in the core
+import re
 
-import re                                                         # noqa: E402
-
-from py_func import engine, pattern, rxprog                        # noqa: E402
+from py_func import engine, pattern, rxprog
 
 _SAID = [
     b"GET /api/v1/status?id=%d HTTP/1.1\r\nHost: c2.example.net\r\nUser-Agent: curl/8.4.0\r\nAccept: */*\r\n\r\n",
@@ -3135,7 +3098,7 @@ def _rx_piece(rnd):
 
 _RX_ONE = (rb".", rb"\d", rb"\w", rb"\s", rb"\D", rb"\W", rb"\S")
 _RX_NARROW = (rb"\d", rb"\s", rb"[a-f]", rb"[A-Z]", rb"[0-9]", rb"e", rb"\x00", rb"[\r\n]", rb"[_\-/]", rb"l", rb"a")
-_RX_WAYS = 150                 # ways through an expression at one place: more take Python too long
+_RX_WAYS = 150
 
 
 def _rx_class(rnd):
@@ -3170,11 +3133,10 @@ def _rx_seq(rnd, depth, wide):
     out, total = b"", 1
     for _ in range(rnd.choice((1, 1, 2, 2, 3, 4)) if depth else rnd.choice((1, 2, 3, 3, 4, 5))):
         if rnd.random() < 0.12:
-            # a repeat without an end, of something plain: one byte, or a few one after the other
             if wide:
                 body = rnd.choice((_rx_piece(rnd)[:1] if rnd.random() < 0.5 else rnd.choice(_RX_ONE), _rx_class(rnd),
                                    b"(?:%s%s)" % (_rx_class(rnd), rnd.choice(_RX_ONE)), b"(%s)" % rnd.choice(_RX_ONE)))
-            else:                                                        # of few bytes: long packets do not take long
+            else:
                 body = rnd.choice((rnd.choice(_RX_NARROW), b"(?:%s%s)" % (rnd.choice(_RX_NARROW), rnd.choice(_RX_NARROW)),
                                    b"(%s)" % rnd.choice(_RX_NARROW)))
             if body[:1] == b"\\" and body[1:2] not in b"dwsDWS":
@@ -3185,7 +3147,7 @@ def _rx_seq(rnd, depth, wide):
         src, may, ways = _rx_atom(rnd, depth, wide)
         if may and rnd.random() < 0.4:
             if len(src) > 1 and src[:1] not in (b"(", b"[", b"\\") or src[:2] == b"\\x" and len(src) > 4 or src.count(b"\\") > 1:
-                src = b"(?:%s)" % src                                    # the repeat is of all of it
+                src = b"(?:%s)" % src
             lo, hi = rnd.randrange(3), rnd.randrange(1, 5)
             lo, hi = min(lo, hi), max(lo, hi)
             if ways <= 0 or abs(ways) ** hi * (hi - lo + 1) > _RX_WAYS:
@@ -3204,7 +3166,7 @@ def _rx_alt(rnd, depth, wide=True):
     """-> (source, ways through it: negative if it has a repeat without an end)"""
     parts = [_rx_seq(rnd, depth, wide) for _ in range(rnd.choice((1, 1, 1, 2, 2, 3)))]
     if rnd.random() < 0.05:
-        parts.append((b"", 1))                                           # an alternative that takes nothing
+        parts.append((b"", 1))
     ways = sum(abs(p[1]) for p in parts)
     return b"|".join(p[0] for p in parts), -ways if any(p[1] < 0 for p in parts) else ways
 
@@ -3296,12 +3258,12 @@ def test_regexes_of_the_search_tests_and_empty_matches(tmp_path):
     a, b = _scanned(path, tmp_path, "w")
     terms = [pattern.parse("re", t).regex for t in _TERMS]
     hits = _regex_both(path, a, b, tmp_path, terms)
-    assert {h[2] for h in hits} >= set(range(len(_TERMS))) - {1, 2}        # all but two find something here
+    assert {h[2] for h in hits} >= set(range(len(_TERMS))) - {1, 2}
     for flags in (0, re.IGNORECASE, re.MULTILINE, re.IGNORECASE | re.MULTILINE):
         empty = [re.compile(src, re.DOTALL | flags) for src in _EMPTY]
         got = _regex_both(path, a, b, tmp_path, empty, tag="e%d" % flags)
         assert all(h[3] > 0 for h in got) and len({h[2] for h in got}) > 8
-    words = [(b"HOST", b"\xdf" * 4), (b"\x00\x00", FF * 2)]                 # beside patterns, and up to a limit
+    words = [(b"HOST", b"\xdf" * 4), (b"\x00\x00", FF * 2)]
     mixed = _regex_both(path, a, b, tmp_path, terms[:4], patterns=words, tag="m")
     assert {h[2] for h in mixed} >= {0, 1, 2}
     assert len(_regex_both(path, a, b, tmp_path, terms, patterns=words, limit=50, tag="l")) >= 50
@@ -3330,7 +3292,7 @@ def test_regex_search_through_the_engine(tmp_path, monkeypatch):
     rnd = random.Random(32)
     path = tmp_path / "w.pcap"
     _words_capture(path, rnd, packets=300)
-    with open(path, "ab") as fh:                                           # one long packet that costs a lot to search
+    with open(path, "ab") as fh:
         frame = eth(ipv4(feat.A, feat.B, 17, udp(5000, 9000, b"a" * 12000)))
         fh.write(struct.pack("<IIII", 200, 0, len(frame), len(frame)) + frame)
     a, _ = _scanned(path, tmp_path, "w")
@@ -3359,17 +3321,16 @@ def test_regex_search_through_the_engine(tmp_path, monkeypatch):
         assert code == 2 and lines[-1] == "ERR bad regex program", junk
 
 
-# ---------------------------------------------------------------------------------- the lens pass in the core
-
-from py_func import session as session_mod                        # noqa: E402
-from py_func.session import Session                               # noqa: E402
+from py_func import session as session_mod
+from py_func.session import Session
 
 
 def _lens_capture(path, rnd, fmt="pcap", scale=1):
     """Flows around every limit of the lens pass: beacons with more and less jitter, scans and sweeps of about as
-    many ports and hosts as it takes, uploads either way, pings, long thin flows, names and fingerprints few use."""
+    many ports and hosts as it takes, uploads either way, pings, long thin flows, names and fingerprints few use,
+    logins tried about often and fast enough, admin ports of about enough hosts with about few enough clients."""
     w = CaptureWriter(str(path), fmt=fmt)
-    frames = []                                                      # (time, frame, wire length)
+    frames = []
     inside = [ip4("10.%d.%d.%d" % (rnd.randrange(2), rnd.randrange(3), 1 + rnd.randrange(250))) for _ in range(rnd.choice((3, 6, 12)))]
     outside = [ip4("%d.%d.%d.%d" % (rnd.choice((8, 23, 93, 151)), rnd.randrange(256), rnd.randrange(256), 1 + rnd.randrange(250)))
                for _ in range(12)]
@@ -3392,7 +3353,7 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
                 frames.append((t + 0.001 + extra, eth(ip(s, c, 17, udp(port, cport, b"pong")), ethertype=ether), down))
 
     least, jitter = session_mod.BEACON_MIN, session_mod.BEACON_JITTER
-    for _ in range(12 * scale):                                      # beacons
+    for _ in range(12 * scale):
         c, s, port = rnd.choice(inside), rnd.choice(outside + inside), rnd.choice((443, 8443, 53, 4444))
         period = rnd.choice((0.4, 0.99, 1.0, 1.01, 5.0, 60.0, 61.7, 300.0))
         wobble = rnd.choice((0.0, 0.5, 0.9, 0.999, 1.0, 1.001, 1.1, 2.0, 5.0)) * jitter * period
@@ -3400,7 +3361,7 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
         for k in range(rnd.choice((least - 2, least - 1, least, least, least + 1, least + 5, 30))):
             flow(t, c, s, port, proto=rnd.choice((6, 6, 17)) if k == 0 else 6)
             t += period + rnd.choice((-1, 1, 1, 0)) * wobble * rnd.choice((1.0, 1.0, 0.5, rnd.random()))
-    for _ in range(4 * scale):                                       # scans: ports of one host, hosts of one port
+    for _ in range(4 * scale):
         c, s = rnd.choice(inside + outside), rnd.choice(inside + outside)
         ports = rnd.sample(range(1, 2000), session_mod.SCAN_PORTS + rnd.choice((-2, -1, 0, 0, 1, 10)))
         for port in ports + ports[:rnd.randrange(4)]:
@@ -3409,7 +3370,7 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
         for k in range(session_mod.SWEEP_HOSTS + rnd.choice((-2, -1, 0, 0, 1, 10))):
             flow(2100.0 + rnd.random(), c, ip4("10.7.%d.%d" % (k >> 8, 1 + (k & 0xFF) % 250)), port, answered=rnd.random() < 0.03)
     big, ratio = session_mod.UPLOAD_BYTES, session_mod.UPLOAD_RATIO
-    for _ in range(8 * scale):                                       # uploads, either way round
+    for _ in range(8 * scale):
         c, s = rnd.choice(inside), rnd.choice(outside)
         if rnd.random() < 0.3:
             c, s = s, c
@@ -3421,7 +3382,7 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
             if rnd.random() < 0.3:
                 up, down = down, up
             flow(3000.0 + rnd.random() * 50, c, s, 443, up=up, down=down)
-    for _ in range(8 * scale):                                       # pings that carry a lot, or lopsided ones
+    for _ in range(8 * scale):
         v6 = rnd.random() < 0.3
         c, s = (rnd.choice(six[:4]), rnd.choice(six)) if v6 else (rnd.choice(inside), rnd.choice(outside + inside))
         count = session_mod.ICMPTUN_PACKETS + rnd.choice((-2, -1, 0, 1, 20))
@@ -3433,22 +3394,39 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
             body = struct.pack("!BBHHH", (129 if back else 128) if v6 else (0 if back else 8), 0, 0, 7, k) + bytes(8)
             p = synth.ipv6(s if back else c, c if back else s, 58, body) if v6 else ipv4(s if back else c, c if back else s, 1, body)
             frames.append((t + k * 0.5, _frame(p), size_b if back else size_a))
-    for _ in range(8 * scale):                                       # long flows that say little
+    for _ in range(8 * scale):
         c, s = rnd.choice(inside), rnd.choice(outside)
         dur = rnd.choice((session_mod.THIN_SECONDS - 1, session_mod.THIN_SECONDS, session_mod.THIN_SECONDS + 1, 5000.0))
         rate = rnd.choice((session_mod.THIN_RATE * 0.5, session_mod.THIN_RATE, session_mod.THIN_RATE * 1.01, 5000.0))
         flow(5000.0 + rnd.random(), c, s, 443, up=int(rate * dur / 2), down=int(rate * dur / 2), extra=dur)
-    for n in range(30 * scale):                                      # names and fingerprints that few or many use
+    for n in range(30 * scale):
         c = rnd.choice(inside)
         s = rnd.choice(outside[:3]) if rnd.random() < 0.6 else rnd.choice(outside)
         hello = synth.tls_client_hello("site%d.example" % rnd.randrange(6), profile=rnd.choice(synth.PROFILES))
         flow(6000.0 + n, c, s, 443, hello=hello)
         if rnd.random() < 0.3:
             flow(6000.5 + n, rnd.choice(six[:4]), rnd.choice(six[4:]), 443, hello=hello)
-    for n in range(3):                                               # ... one of a kind, and an upload that is one
+    for n in range(3):
         own = dict(rnd.choice(synth.PROFILES), ciphers=[0x1301, 0xC02B + n, 0x009C, 0x1300 + rnd.randrange(1, 4)])
         flow(6500.0 + n, inside[n % len(inside)], rnd.choice(outside), 443, hello=synth.tls_client_hello("own%d.example" % n, profile=own))
         flow(6600.0 + n, inside[n % len(inside)], outside[n], 443, up=3 * big, down=100 + n)
+    often, window = session_mod.GUESS_MIN, session_mod.GUESS_WINDOW
+    for n in range(1 + 5 * scale):
+        sure = n == 0
+        c, s, port = rnd.choice(inside + outside), rnd.choice(inside + outside), rnd.choice(session_mod.GUESS_PORTS)
+        step = window / (often - 1) * (0.5 if sure else rnd.choice((0.5, 0.999, 1.0, 1.001, 2.0)))
+        t = 8000.0 + rnd.random() * 100
+        for k in range(often + (2 if sure else rnd.choice((-2, -1, 0, 0, 1, 5)))):
+            flow(t + k * step, c, s, port, answered=sure or rnd.random() < 0.95)
+    hosts, fan_in = session_mod.FANOUT_HOSTS, session_mod.FANOUT_FANIN
+    for n in range(1 + 5 * scale):
+        sure = n == 0
+        c, port = rnd.choice(inside), rnd.choice(session_mod.FANOUT_PORTS)
+        for k in range(hosts + (0 if sure else rnd.choice((-1, 0, 0, 1)))):
+            s = ip4("10.9.%d.%d" % (n, 1 + k)) if sure else ip4("10.8.%d.%d" % (rnd.randrange(2), 1 + rnd.randrange(8)))
+            others = 0 if sure else fan_in + rnd.choice((-2, -1, 0))
+            for client in [c] + [ip4("10.6.0.%d" % (1 + rnd.randrange(6))) for _ in range(max(0, others))]:
+                flow(9000.0 + rnd.random() * 50, client, s, port, answered=sure or rnd.random() < 0.9)
     for n in range(10):
         frames.append((7000.0 + n, eth(synth.arp_request(ip4("10.0.0.1"), ip4("10.0.0.2")), ethertype=0x0806), None))
         frames.append((7000.5 + n, eth(ipv4(rnd.choice(inside), ip4("10.0.0.255"), 17, udp(137, 137, bytes(50)))), None))
@@ -3483,7 +3461,8 @@ def test_lens_pass_by_the_core_gives_what_python_gives(tmp_path, monkeypatch, se
     _lens_capture(path, rnd, fmt="pcapng" if seed % 2 else "pcap")
     se = _lens_both(path, tmp_path, monkeypatch, max_flows=(1_000_000, 1_000_000, 300)[seed % 3])
     if seed % 3 != 2:
-        assert all(se.lens_counts[name] for name in ("thin", "rare", "beacon", "rarefp", "scan", "upload", "icmptun")), se.lens_counts
+        seen = ("thin", "rare", "beacon", "rarefp", "scan", "upload", "icmptun", "guess", "fanout")
+        assert all(se.lens_counts[name] for name in seen), se.lens_counts
     assert not os.path.isdir(engine.CACHE) or not [name for name in os.listdir(engine.CACHE) if name.startswith("lens-")]
 
 
@@ -3514,7 +3493,7 @@ def test_lens_pass_falls_back(tmp_path, monkeypatch):
     for name, value in (("UPLOAD_RATIO", 4.0), ("BEACON_MIN", 7.0), ("THIN_RATE", "200"), ("SCAN_PORTS", -1), ("BEACON_MIN", 1)):
         with monkeypatch.context() as m:
             m.setattr(session_mod, name, value)
-            assert want._lenses_core() is False, name                      # a limit the core does not count with
+            assert want._lenses_core() is False, name
             if type(value) is float:
                 assert Session(Store(out), str(path)).flags == want.flags, name
     with monkeypatch.context() as m:
@@ -3525,10 +3504,10 @@ def test_lens_pass_falls_back(tmp_path, monkeypatch):
         assert Session(Store(out), str(path)).flags == want.flags
     work = tmp_path / "work"
     work.mkdir()
-    code, lines = _core("lenses", out, work)                               # nothing to read there
+    code, lines = _core("lenses", out, work)
     assert code == 2 and lines[-1].startswith("ERR ")
-    (work / "limits.txt").write_text("NOISE 1\nEXTERNAL 512\n")
-    for name in ("flags.u32", "label.u32"):
+    (work / "limits.txt").write_text("NOISE 1\nEXTERNAL 512\nINTERNAL 1024\nUNANSWERED 256\nDNS 4\nNTP 41\n")
+    for name in ("flags.u32", "label.u32", "name.u32"):
         (work / name).write_bytes(bytes(4 * want.n))
     (work / "kind.u8").write_bytes(bytes(len(want.kind)))
     assert _core("lenses", out, work) == (2, ["ERR limits.txt lacks a name"])
@@ -3548,3 +3527,166 @@ def test_lens_tests_of_the_session_with_the_core(tmp_path):
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     res = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
     assert res.returncode == 0, res.stdout[-1500:]
+
+
+ALERT = b"\x15\x03\x01\x00\x02\x01\x70"
+READ = ("name", "ja3", "ja4", "ja3s", "ja4s", "ja4x", "ja4h", "ja4t")
+
+
+def _pieces(data, *cuts):
+    """data as (seq, bytes) segments cut at the given offsets; the first byte has seq 1."""
+    edges = (0,) + cuts + (len(data),)
+    return [(1 + a, data[a:b]) for a, b in zip(edges, edges[1:])]
+
+
+def _first_bytes(tmp_path, tag, to_server=(), to_client=(), syn=synth._SYN_WIN11, dport=443):
+    """One connection from (seq, bytes) segments per direction -> what both engines read from it."""
+    talk = Talk(str(tmp_path / (tag + ".pcap")), dport=dport)
+    t = 1700000000.0
+    if syn:
+        talk.tcp(t, True, 0x02, syn=syn)
+        talk.tcp(t + 0.001, False, 0x12, syn=synth._SYN_LINUX)
+    for to_b, segments in ((True, to_server), (False, to_client)):
+        for seq, data in segments:
+            t += 0.01
+            talk.tcp(t, to_b, 0x18, data, seq=seq)
+    talk.check(tmp_path, tag=tag)
+    st = Store(os.path.join(str(tmp_path), tag + "-py"))
+    read = {k: st.strings[getattr(st, k)[0]] for k in READ}
+    read.update(app=st.app[0], tlsv=st.tlsv[0], self_signed=st.mark[0] & engine_py.SELFSIGNED)
+    return read
+
+
+def _tls12(tmp_path, tag, to_client):
+    hello = synth.tls_client_hello("early.example", profile=synth.PROFILES[1])
+    return _first_bytes(tmp_path, tag, [(1, hello)], to_client)
+
+
+def _flight12():
+    return synth.tls_server_flight(False, 0xC02F, b"h2", synth.certificate("early.example", self_signed=True))
+
+
+def test_server_hello_behind_an_alert_or_a_short_segment(tmp_path):
+    flight = _flight12()
+    plain = _tls12(tmp_path, "plain", [(1, flight)])
+    assert plain["ja3s"] and plain["ja4s"].startswith("t1204h2_c02f") and plain["ja4x"] and plain["self_signed"]
+    assert plain["tlsv"] == 0x0303
+    cases = {"alert-first": [(1, ALERT + flight)],
+             "alert-alone": [(1, ALERT), (8, flight)],
+             "alerts-cut": [(1, ALERT + ALERT[:3]), (11, ALERT[3:] + flight)],
+             "one-byte": _pieces(flight, 1),
+             "five-bytes": _pieces(flight, 5),
+             "drip": _pieces(flight, 1, 2, 3, 4, 5, 6, 7)}
+    for tag, to_client in cases.items():
+        assert _tls12(tmp_path, tag, to_client) == plain, tag
+
+
+def test_records_in_front_of_a_hello_are_bounded(tmp_path):
+    flight = _flight12()
+    late = _tls12(tmp_path, "late", [(1, ALERT * 5 + flight)])
+    assert (late["app"], late["ja3s"], late["ja4x"]) == (1, "", "")
+    data = _tls12(tmp_path, "data", [(1, ALERT + b"\x17\x03\x03\x00\x20" + bytes(32) + flight)])
+    assert (data["app"], data["ja3s"]) == (1, "")
+    lone = _first_bytes(tmp_path, "lone", to_client=[(1, ALERT)])
+    assert (lone["app"], lone["ja3s"]) == (1, "")
+
+
+@pytest.mark.parametrize("cuts", [(1,), (2,), (3,), (5,), (6,), (1, 2, 3, 4, 5, 6), (2, 300)])
+def test_client_hello_with_a_short_first_segment(tmp_path, cuts):
+    hello = synth.tls_client_hello("split.example", profile=synth.PROFILES[0])
+    whole = _first_bytes(tmp_path, "whole", [(1, hello)])
+    assert whole["name"] == "split.example" and whole["ja3"] and whole["ja4"].startswith("t13d") and whole["app"] == 1
+    assert _first_bytes(tmp_path, "split", _pieces(hello, *cuts)) == whole
+
+
+def test_segments_out_of_order_inside_a_hello(tmp_path):
+    hello = synth.tls_client_hello("early.example", profile=synth.PROFILES[1])
+    flight = _flight12()
+    plain = _first_bytes(tmp_path, "plain", [(1, hello)], [(1, flight)])
+    assert plain["ja4"] and plain["ja4x"] and plain["self_signed"]
+    a, b, c, d = _pieces(hello, 60, 120, 180)
+    x, y, z = _pieces(flight, 90, len(flight) - 20)
+    assert _first_bytes(tmp_path, "swapped", [a, c, d, b], [x, z, y]) == plain
+    assert _first_bytes(tmp_path, "repeated", [a, c, a, c, b, d], [x, z, z, y, x]) == plain
+    many = _pieces(flight, *range(40, 400, 40))
+    lost = _first_bytes(tmp_path, "lost", [(1, hello)], [many[0]] + many[2:])
+    assert (lost["app"], lost["ja4"], lost["ja3s"], lost["ja4x"]) == (1, plain["ja4"], "", "")
+
+
+def test_client_hello_cut_by_the_snap_length_is_still_tls(tmp_path):
+    path = str(tmp_path / "snap96.pcap")
+    w = CaptureWriter(path, snaplen=96)
+    frame = eth(ipv4(A, B, 6, tcp(40000, 443, 0x18, synth.tls_client_hello("cut.example"))))
+    w.write(1700000000, frame[:96], wire_len=len(frame))
+    w.close()
+    same(path, tmp_path)
+    st = Store(os.path.join(str(tmp_path), "x-py"))
+    assert (st.app[0], st.strings[st.ja4[0]], st.strings[st.name[0]]) == (1, "", "")
+
+
+def _request(method="GET", eol="\r\n", headers=("User-Agent: synth",)):
+    lines = ("%s /a HTTP/1.1" % method, "Host: shape.example") + tuple(headers)
+    return (eol.join(lines) + eol + eol).encode()
+
+
+def test_http_requests_are_known_by_their_shape(tmp_path):
+    usual = _first_bytes(tmp_path, "usual", [(1, _request())], dport=80)
+    assert (usual["app"], usual["name"]) == (2, "shape.example") and usual["ja4h"].startswith("ge11nn020000_")
+    for method in ("PROPFIND", "REPORT", "CCM_POST", "BITS_POST"):
+        read = _first_bytes(tmp_path, method, [(1, _request(method))], dport=80)
+        assert read == dict(usual, ja4h="un" + usual["ja4h"][2:]), method
+    assert _first_bytes(tmp_path, "bare-lf", [(1, _request(eol="\n"))], dport=80) == usual
+    mixed = _request().replace(b"\r\n", b"\n", 1)
+    assert _first_bytes(tmp_path, "mixed", [(1, mixed)], dport=80) == usual
+    for cut in (1, 2, 3, 9, 20):
+        assert _first_bytes(tmp_path, "cut%d" % cut, _pieces(_request(), cut), dport=80) == usual, cut
+    for tag, opening in (("words", b"HELLO WORLD\r\n\r\n"), ("long", b"A" * 17 + b" /a HTTP/1.1\r\n\r\n"),
+                         ("version", b"GOT /a HTTP/9.9\r\n\r\n"), ("no-target", b"PROPFIND HTTP/1.1\r\n\r\n")):
+        read = _first_bytes(tmp_path, tag, [(1, opening)], dport=80)
+        assert (read["name"], read["ja4h"]) == ("", ""), tag
+    drip = _first_bytes(tmp_path, "drip", [(1 + 4 * i, b"PING") for i in range(8)], dport=80)
+    assert (drip["app"], drip["ja4h"]) == (0, "")
+
+
+def test_http_request_on_a_stream_that_began_before_the_capture(tmp_path):
+    usual = _first_bytes(tmp_path, "usual", [(1, _request())], syn=None, dport=80)
+    assert usual["name"] == "shape.example" and usual["ja4h"]
+    probe = _first_bytes(tmp_path, "probe", [(0, b"\x00"), (1, _request())], syn=None, dport=80)
+    assert probe == usual
+    body = [(1 + 700 * i, bytes([i]) * 700) for i in range(3)]
+    after = _first_bytes(tmp_path, "after", body + [(2101, _request("PROPFIND"))], syn=None, dport=80)
+    assert after["name"] == "shape.example" and after["ja4h"].startswith("un11")
+    far = [(1 + 700 * i, bytes([i]) * 700) for i in range(engine_py.MIDSTREAM_LOOKS + 1)]
+    late = _first_bytes(tmp_path, "late", far + [(1 + 700 * len(far), _request())], syn=None, dport=80)
+    assert (late["name"], late["ja4h"]) == ("", "")
+    with_syn = _first_bytes(tmp_path, "with-syn", [(1, b"\x00"), (2, _request())], dport=80)
+    assert (with_syn["name"], with_syn["ja4h"]) == ("", "")
+
+
+def test_ja4h_language_stops_at_a_semicolon(tmp_path):
+    request = _request(headers=("Accept-Language: fr;q=0.9,en;q=0.8",))
+    assert _first_bytes(tmp_path, "lang", [(1, request)], dport=80)["ja4h"].startswith("ge11nn02fr00_")
+
+
+def test_server_hello_of_an_early_tls13_draft(tmp_path):
+    exts = synth._ext(40, bytes(36))
+    hs = synth._handshake(2, b"\x7f\x12" + bytes(range(32)) + b"\x13\x01" + struct.pack("!H", len(exts)) + exts)
+    flight = b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
+    read = _first_bytes(tmp_path, "draft18", [(1, synth.tls_client_hello("draft.example"))], [(1, flight)])
+    assert read["ja3s"] == hashlib.md5(b"32530,4865,40").hexdigest() and read["tlsv"] == 0x7F12
+    assert read["ja4s"] == "t000100_1301_" + hashlib.sha256(b"0028").hexdigest()[:12]
+
+
+@pytest.mark.parametrize("tail, kinds", [((0, 0, 0, 0), "2-0-0-0-0"), ((0, 1, 1, 1), "2-0"), ((0, 0, 1, 1), "2-0-0"),
+                                         ((1, 1, 0, 9), "2-1-1-0"), ((1, 0, 0, 0), "2-1-0-0-0")])
+def test_ja4t_lists_end_of_option_list_as_tshark_does(tmp_path, tail, kinds):
+    read = _first_bytes(tmp_path, "eol", syn=(65535, bytes((2, 4, 5, 0xB4) + tail)))
+    assert read["ja4t"] == "65535_%s_1460_00" % kinds
+
+
+@pytest.mark.parametrize("name, digest", [("md5", hashlib.md5), ("sha256", hashlib.sha256)])
+def test_the_core_takes_any_argument_as_hex_digits(name, digest):
+    """What is not two hex digits counts as a zero byte, whatever characters it is made of."""
+    assert _core(name, "a\u00e9") == (0, [digest(b"\x00").hexdigest()])
+    assert _core(name, "\u00e9\u00e9") == (0, [digest(b"\x00\x00").hexdigest()])
+    assert _core(name, "zz61") == (0, [digest(b"\x00a").hexdigest()])

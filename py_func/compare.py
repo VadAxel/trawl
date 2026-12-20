@@ -9,9 +9,9 @@ from . import simsig
 from .proto import IP_PROTOCOLS, PORT_PROTOCOLS
 from .store import FINGERPRINTS
 
-TABLE = ("host", "server", "name") + FINGERPRINTS            # read off the flow table
-CONTENT = ("string", "payload", "prefix", "head", "shape")   # read off the digest (content.digest)
-KINDS = TABLE + CONTENT + ("similar",)                       # beginnings that are alike, not the same
+TABLE = ("host", "server", "name") + FINGERPRINTS
+CONTENT = ("string", "payload", "prefix", "head", "shape")
+KINDS = TABLE + CONTENT + ("similar",)
 MAX_ROWS = 200_000
 
 
@@ -42,6 +42,9 @@ def facts(s):
             server[k] = server.get(k, 0) + 1
         if label[i]:
             name[label[i]] = name.get(label[i], 0) + 1
+    for i, asked in zip(s.ask_stream, s.ask_label):
+        if asked != label[i]:
+            name[asked] = name.get(asked, 0) + 1
     out = {"host": {s.ip_text[h]: c for h, c in host.items()},
            "server": {"%s %s/%d" % (s.ip_text[b], IP_PROTOCOLS.get(p, str(p)).lower(), port): c
                       for (b, port, p), c in server.items()},
@@ -83,7 +86,7 @@ class Shared:
             da, db = a.store.digest(kind), b.store.digest(kind)
             both = da.keys() & db.keys()
             self.score[kind] = [len(both), len(da), len(db)]
-            rows += [[kind, None, da[k][0], db[k][0], None, k, da[k][1:]] for k in both]     # text when shown
+            rows += [[kind, None, da[k][0], db[k][0], None, k, da[k][1:]] for k in both]
         rows += self._similar(a.sims(), b.sims())
         order = {k: n for n, k in enumerate(KINDS)}
         rows.sort(key=lambda r: (order[r[0]], -(r[2] + r[3])))

@@ -3,9 +3,9 @@
 use std::hash::Hasher;
 
 const MD5_S: [u32; 64] = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
-    14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15,
-    21, 6, 10, 15, 21,
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15,
+    21,
 ];
 const MD5_K: [u32; 64] = [
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8,
@@ -115,13 +115,13 @@ fn md5_block(s: &mut [u32; 4], block: &[u8]) {
         *w = u32::from_le_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
     }
     let (mut a, mut b, mut c, mut d) = (s[0], s[1], s[2], s[3]);
-    // one step: $a = $b + rotl($a + f($b, $c, $d) + word + constant, shift); four of them turn the wheel once
     macro_rules! step {
         ($f:ident, $a:ident, $b:ident, $c:ident, $d:ident, $i:expr, $g:expr, $s:expr) => {
-            $a = $b.wrapping_add($a.wrapping_add($f($b, $c, $d)).wrapping_add(m[($g) & 15]).wrapping_add(MD5_K[$i]).rotate_left($s));
+            $a = $b.wrapping_add(
+                $a.wrapping_add($f($b, $c, $d)).wrapping_add(m[($g) & 15]).wrapping_add(MD5_K[$i]).rotate_left($s),
+            );
         };
     }
-    // $mul and $add say which word a step takes: word (step * $mul + $add) mod 16
     macro_rules! round {
         ($from:expr, $f:ident, $mul:expr, $add:expr, $s0:expr, $s1:expr, $s2:expr, $s3:expr) => {
             let mut i = $from;
@@ -215,7 +215,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     for block in padded(data, true).chunks_exact(64) {
         #[cfg(target_arch = "aarch64")]
         if fast {
-            // SAFETY: the processor has these instructions, and a block is 64 bytes.
             unsafe { sha256_block_hw(&mut h, block) };
             continue;
         }
@@ -289,7 +288,6 @@ unsafe fn sha256_block_hw(h: &mut [u32; 8], block: &[u8]) {
     for i in 0..16 {
         let wk = vaddq_u32(w[i % 4], vld1q_u32(SHA_K.as_ptr().add(4 * i)));
         if i < 12 {
-            // the four words sixteen further on
             w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]), w[(i + 2) % 4], w[(i + 3) % 4]);
         }
         let before = abcd;

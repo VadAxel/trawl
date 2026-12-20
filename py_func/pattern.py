@@ -5,7 +5,7 @@
     hex:de ad be ef            bytes, written almost any way: deadbeef  0xDEADBEEF  de:ad:be:ef  de-ad
                                \\xde\\xad  {0xde, 0xad}  { DE AD ?? EF }  d? ?e  de [2-4] ef  |de ad|GET|0d 0a|
     bits:1101xxxx 10101101     bit by bit, x for either
-    b64:secret                 the text as it looks inside base64, at any alignment
+    b64:secret                 the text as it looks inside base64, at any alignment (not across a line break)
     re:/pass(word)?=\\w+/i      a regular expression over the bytes of one packet
 
 A Spec holds the alternatives as (bytes, mask) pairs, or the expression.
@@ -13,12 +13,12 @@ A Spec holds the alternatives as (bytes, mask) pairs, or the expression.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import re
 
 KINDS = ("find", "text", "hex", "bits", "b64", "re")
 MAX = 256
+_B64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 _ESC = {"n": 10, "r": 13, "t": 9, "0": 0, "\\": 92, '"': 34, "'": 39, ",": 44, "|": 124}
 
 
@@ -28,8 +28,8 @@ class PatternError(ValueError):
 
 class Spec:
     def __init__(self, text, alts=(), regex=None):
-        self.text = text                      # the term as written
-        self.alts = list(alts)                # [(bytes, mask), ...]
+        self.text = text
+        self.alts = list(alts)
         self.regex = regex
         seed = regex.pattern + b"/%d" % regex.flags if regex is not None else b"|".join(p + b"&" + m for p, m in self.alts)
         self.key = hashlib.sha1(seed).hexdigest()[:20]
@@ -106,7 +106,7 @@ def _nibbles(text):
 def _hex(value):
     """Bytes written in hex, in about any notation.  -> [(bytes, mask), ...]"""
     v = value.strip()
-    if v.startswith("|") and v.endswith("|") and len(v) > 1:          # |de ad|text|be ef|
+    if v.startswith("|") and v.endswith("|") and len(v) > 1:
         pat, mask = bytearray(), bytearray()
         for i, piece in enumerate(v[1:-1].split("|")):
             if i % 2:
@@ -121,7 +121,7 @@ def _hex(value):
     if (v[:1] == "{" and v[-1:] == "}") or (v[:1] == "[" and v[-1:] == "]" and not re.fullmatch(r"\[[\s\d-]*\]", v)):
         v = v[1:-1]
     alts = [(b"", b"")]
-    for piece in re.split(r"(\[\s*\d+\s*(?:-\s*\d+\s*)?\])", v):        # [n] or [n-m]: that many bytes of anything
+    for piece in re.split(r"(\[\s*\d+\s*(?:-\s*\d+\s*)?\])", v):
         jump = re.fullmatch(r"\[\s*(\d+)\s*(?:-\s*(\d+)\s*)?\]", piece)
         if jump:
             lo = int(jump.group(1))
@@ -160,18 +160,43 @@ def _bits(value):
     return [(bytes(pat), bytes(mask))]
 
 
-def _b64(value):
-    """The three ways the text can sit inside base64, without the characters its neighbours decide."""
-    raw = unescape(value)
+def _cover(wanted):
+    """(byte, mask) pairs that take the base64 characters ``wanted`` and none of the other ones."""
+    others = frozenset(_B64) - wanted
     out = []
-    for shift, lead in ((0, 0), (1, 2), (2, 3)):
-        enc = base64.b64encode(bytes(shift) + raw)
-        tail = {0: 0, 1: 3, 2: 2}[(shift + len(raw)) % 3]
-        piece = enc[lead:len(enc) - tail]
-        if len(piece) >= 4:
-            out.append((piece, b"\xff" * len(piece)))
-    if not out:
+    left = sorted(wanted)
+    while left:
+        value, mask = left[0], 0xFF
+        for bit in (1, 2, 4, 8, 16, 32):
+            wider = mask & ~bit
+            gained = value ^ bit
+            if any(c & mask == gained & mask for c in left) and not any(c & wider == value & wider for c in others):
+                mask = wider
+        out.append((value & mask, mask))
+        left = [c for c in left if c & mask != value & mask]
+    return out
+
+
+def _b64(value):
+    """The three ways the text can sit inside base64.  A character its neighbours share in is given by what the
+    text decides of it: every pair that takes those characters."""
+    raw = unescape(value)
+    if len(raw) < 3:
         raise PatternError("too short for base64")
+    out = []
+    for shift in range(3):
+        width = -(-8 * (shift + len(raw)) // 6) * 6
+        spare = width - 8 * (shift + len(raw))
+        word = int.from_bytes(raw, "big") << spare
+        known = ((1 << 8 * len(raw)) - 1) << spare
+        alts = [(b"", b"")]
+        for at in range(width - 6, -1, -6):
+            sure = (known >> at) & 63
+            if not sure:
+                continue
+            fits = frozenset(c for v, c in enumerate(_B64) if v & sure == (word >> at) & sure)
+            alts = [(p + bytes((b,)), m + bytes((k,))) for p, m in alts for b, k in _cover(fits)]
+        out += alts
     return out
 
 
@@ -211,7 +236,7 @@ def parse(kind, value):
         alts = _bits(value)
     elif kind == "b64":
         alts = _b64(value)
-    else:                                                    # find: as text, and as bytes if it reads that way
+    else:
         alts = _text(value[1:], True) if value.startswith("=") else _text(value)
         looks = re.fullmatch(r"\s*(\{.*\}|\|.*\||(?:0[xX]|\\x)?[0-9a-fA-F?]{2}(?:[\s:,;_\-]*(?:0[xX]|\\x)?[0-9a-fA-F?]{2})+)\s*", value, re.S)
         try:
