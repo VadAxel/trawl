@@ -160,7 +160,7 @@ def file_item(name, data, kind="", fields=()):
     data = bytes(data)
     what = sniff(data)
     return item("file", name, " ".join(x for x in (kind, what if what and what not in kind else "", size(len(data))) if x),
-                list(fields) + [["sha256", hashlib.sha256(data).hexdigest()], ["md5", hashlib.md5(data).hexdigest()],
+                list(fields) + [["sha256", hashlib.sha256(data).hexdigest()], ["md5", hashlib.md5(data, usedforsecurity=False).hexdigest()],
                                 ["looks like", what]], data=data, name=name)
 
 
@@ -1453,7 +1453,7 @@ def host_key(blob):
     if parts[0] == b"ssh-rsa" and len(parts) >= 3:
         bits = " %d" % (len(parts[2].lstrip(b"\x00")) * 8)
     sha = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode("ascii").rstrip("=")
-    md5 = hashlib.md5(key).hexdigest()
+    md5 = hashlib.md5(key, usedforsecurity=False).hexdigest()
     line = "%s %s\n" % (kind, base64.b64encode(blob).decode("ascii"))
     return item("key", "%s%s %s" % (kind, bits, sha), "host certificate" if extra else "host key", [
         ["type", kind + bits], ["sha256", sha], ["md5", ":".join(md5[i:i + 2] for i in range(0, 32, 2))]] + extra +

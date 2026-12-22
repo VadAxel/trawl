@@ -24,6 +24,7 @@ from .session import FLAGS, open_session
 from .store import Store
 
 _WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+_STATIC = {name: os.path.join(_WEB, name) for name in sorted(os.listdir(_WEB)) if os.path.isfile(os.path.join(_WEB, name))}
 _TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
           ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}
 _CAPTURE = re.compile(r"\.(pcap|pcapng|cap|dmp)\d*(\.|$)|\.(gz|bz2|xz|zst)$", re.I)
@@ -798,8 +799,8 @@ def make_handler(app, hosts):
 
         def _static(self, path):
             name = "index.html" if path in ("/", "") else os.path.basename(path)
-            full = os.path.join(_WEB, name)
-            if not os.path.isfile(full):
+            full = _STATIC.get(name)
+            if full is None:
                 return self._send(404, b"not found", "text/plain")
             with open(full, "rb") as fh:
                 self._send(200, fh.read(), _TYPES.get(os.path.splitext(name)[1], "application/octet-stream"))

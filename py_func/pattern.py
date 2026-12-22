@@ -32,7 +32,7 @@ class Spec:
         self.alts = list(alts)
         self.regex = regex
         seed = regex.pattern + b"/%d" % regex.flags if regex is not None else b"|".join(p + b"&" + m for p, m in self.alts)
-        self.key = hashlib.sha1(seed).hexdigest()[:20]
+        self.key = hashlib.sha256(seed).hexdigest()[:20]
 
 
 def unescape(text):

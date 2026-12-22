@@ -188,7 +188,7 @@ def parse(der):
                 bc = tlv(der, val[1], val[2])
                 first = children(der, bc[1], bc[2]) if bc else []
                 out["ca"] = bool(first and first[0][0] == 1 and der[first[0][1]] != 0)
-    out["sha1"] = hashlib.sha1(out["der"]).hexdigest()
+    out["sha1"] = hashlib.sha1(out["der"], usedforsecurity=False).hexdigest()
     out["sha256"] = hashlib.sha256(out["der"]).hexdigest()
     out["cn"] = common_name(subject_rdns) or (out["san"][0] if out["san"] else out["subject"])
     return out
