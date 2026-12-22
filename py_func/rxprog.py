@@ -237,6 +237,11 @@ class _Build:
         return b"".join(out)
 
 
+def widest(regex):
+    """The bytes a match of a compiled expression can have at most."""
+    return _parser.parse(regex.pattern, regex.flags).getwidth()[1]
+
+
 def compile(regex):
     """The program for a compiled bytes expression, or None when the core does not run all of it."""
     if not isinstance(regex.pattern, bytes) or regex.flags & ~(_FLAGS | re.VERBOSE | re.ASCII):

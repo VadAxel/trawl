@@ -150,7 +150,7 @@ def test_search_across_packets(tmp_path):
     split = [h for h in hits if h[4]]
     assert len(whole) == 1 and whole[0][3] == len(secret) and len(split) == 2
     reader = __import__("py_func.decode", fromlist=["x"]).PacketReader(path, store.meta)
-    for (frame, off, _, n, _), want in zip(split, (secret[5:], b"AD")):
+    for (frame, off, _, n, _), want in zip(split, (secret[:5], b"T")):
         assert bytes(reader.read(store.offsets([frame])[0])[3][off:off + n]) == want
     flows = sorted({content._array(os.path.join(store.folder, "pkt_flow.u32"), "I")[h[0]] for h in hits})
     assert len(flows) == 3

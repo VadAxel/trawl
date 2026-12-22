@@ -629,7 +629,7 @@ def test_only_regular_files_are_opened(site, tmp_path):
     finally:
         os.close(os.open(pipe, os.O_RDWR | os.O_NONBLOCK))
     assert done["keylog"] is False and done["open"] == 200 and "no such file" in done["state"]["error"]
-    assert done["mcp"]["isError"] and done["mcp"]["content"][0]["text"].startswith("not a TLS key log")
+    assert done["mcp"]["isError"] and done["mcp"]["content"][0]["text"].startswith("not a key log or private key")
     assert [e["name"] for e in call(base, "ls", a.token, dir=str(tmp_path))[1]["entries"] if not e["dir"]] == ["real.pcap"]
 
 
@@ -802,7 +802,7 @@ def test_help_is_one_text_for_the_page_and_the_model(site):
     for name in os.listdir(folder):
         if name.endswith(".py"):
             with open(os.path.join(folder, name), encoding="utf-8") as fh:
-                made |= set(re.findall(r'\bitem\("([a-z0-9]+)"', fh.read()))
+                made |= set(re.findall(r'\b(?:item|say\.add)\("([a-z0-9]+)"', fh.read()))
     assert made - {"note"} == set(mcp.KINDS)
 
 

@@ -911,7 +911,7 @@ def packet_rows(session, reader, flow, offset=0, limit=200, marks=None):
 
 
 def hit_rows(session, reader, hits):
-    """The list of search hits: [frame, ts, client, server, offset, length, began earlier, before, match, after, flow]."""
+    """The list of search hits: [frame, ts, client, server, offset, length, goes on in later packets, before, match, after, flow]."""
     s = session.store
 
     def shown(raw):

@@ -18,7 +18,7 @@ extraction. It runs on the Python standard library alone; an optional Rust core 
 - [Filter language](#filter-language)
 - [Pattern search](#pattern-search)
 - [Comparing two captures](#comparing-two-captures)
-- [Decrypting TLS](#decrypting-tls)
+- [Decrypting TLS, DTLS and QUIC](#decrypting-tls-dtls-and-quic)
 - [Use from an LLM (MCP)](#use-from-an-llm-mcp)
 - [Command line](#command-line)
 - [Limitations](#limitations)
@@ -88,7 +88,7 @@ core is not built.
   4in6, Teredo, L2TPv2, PPTP, EtherIP, CAPWAP, MPLS, MPLS-over-UDP, PPPoE, PBB, AH. The tunnel is a column and a filter;
   the same inner addresses under different tunnel ids (VXLAN or Geneve VNI, GRE key) or VLANs are kept apart. A
   conversation whose two directions carry different tags is one stream.
-- IP fragments are counted with their stream and put together again when the stream is read.
+- IP fragments are counted with their stream and put together again when the stream is read or searched.
 - Link types: Ethernet, 802.11 (with Radiotap), Linux cooked v1/v2, raw IP, loopback, PPP, Cisco HDLC, FDDI,
   IP over InfiniBand, pflog, NFLOG, PKTAP, OpenBSD enc, Solaris ipnet, netANALYZER. Packets of other link types are
   counted in a warning.
@@ -99,21 +99,24 @@ core is not built.
   without one, the side that is not on a known server port). `conversations` folds repeated connections between the
   same client and server port into one row. A SYN after 120 s of silence, or on a stream that ended or carried data,
   starts a new row; UDP and other traffic start one after 120 s of silence.
-- Protocols are identified from the payload rather than the port (more than 50, among them TLS, HTTP, SSH, DNS, SMTP,
-  FTP, SMB, RDP, QUIC, WireGuard, Kerberos, LDAP, MQTT, SIP).
-- Names from SNI, HTTP Host, DNS, mDNS, LLMNR, NBNS and DHCP. For QUIC (versions 1 and 2) the name and the
+- Protocols are identified from the payload rather than the port (more than 60, among them TLS, HTTP, SSH, DNS, SMTP,
+  FTP, SMB, RDP, QUIC, WireGuard, Kerberos, LDAP, MQTT, SIP, RTMP, and the industrial protocols Modbus, DNP3, S7comm,
+  IEC 104, EtherNet/IP and BACnet). FTP data, TFTP data and RTP are recognised by the stream that announced them.
+- Names from SNI, HTTP Host, DNS, mDNS, LLMNR, NBNS and DHCP. For QUIC (versions 1, 2 and draft-29) the name and the
   fingerprints are read from the Initial packets. A stream without a name of its own takes the one a DNS answer or
   the pcapng gave its server.
-- Fingerprints: JA3, JA3S, JA4, JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, HASSH and HASSH server.
+- Fingerprints: JA3, JA3S, JA4, JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, HASSH and HASSH server. Known ones are
+  labelled with the software they belong to, see [Fingerprint lists](#fingerprint-lists).
 - Country and flag of external addresses; check against a list of known bad addresses and bad fingerprints.
 
 **Finding things**
 
 - Lenses: rare, beacon, rare fingerprint, thin, scan, bad; and under `more`: off-port, login, self-signed, damaged,
-  tunnel, fragments, upload (far more sent out than came back), DNS tunnelling, ICMP tunnelling.
+  tunnel, fragments, upload (far more sent out than came back), DNS tunnelling, ICMP tunnelling,
+  certificate name, expired, names that do not exist, Kerberos RC4 tickets, long.
 - A filter language over every column, with `and`, `or`, `not` and parentheses.
 - Pattern search in packet contents: text, hex, bits, base64 and regular expressions, including matches that run
-  across the packets of a TCP stream.
+  across the packets of a TCP stream or the fragments of a datagram.
 - Grouping by client, server, name, domain, service, port, country, protocol, fingerprint and more.
 
 **Looking closer**
@@ -121,8 +124,9 @@ core is not built.
 - Packet list, field-by-field decode, hex view and the reassembled payload of a stream, for both sides or one.
 - Items carried by a stream, for one stream or for everything the filter matches: HTTP requests and files,
   certificates, SSH host keys, logins (as captured), mail and attachments (SMTP, POP3, IMAP), FTP and SMB file
-  transfers, VoIP calls with their audio (G.711), DNS answers, and details from Kerberos, LDAP, SNMP, MQTT, Redis,
-  MySQL, PostgreSQL, RDP and others. Files can be saved.
+  transfers, VoIP calls with their audio (G.711), DNS answers, SQL statements (MySQL, PostgreSQL, MS SQL),
+  Windows RPC calls, NFS files, Modbus, DNP3 and S7comm commands, and details from Kerberos, LDAP, SNMP, MQTT, RADIUS,
+  Redis, RDP and others. Files can be saved.
 - A map of who talks to whom and a timeline, both following the filter.
 
 **Working with other tools**
@@ -169,27 +173,42 @@ ip:10.0.0.0/8 port:443,80 name:google tls<1.3 bytes>1MB -is:noise
 | `cc:` | Country code of either end |
 | `tls:` | TLS version: `tls:1.2`, `tls<1.3` |
 | `ja3:` `ja3s:` `ja4:` `ja4s:` `ja4h:` `ja4x:` `ja4t:` `ja4ts:` `ja4ssh:` `hassh:` `hasshs:` `fp:` | Fingerprints; `fp:` matches any of them |
+| `fpname:` | Label of a known fingerprint: `fpname:curl` contains, `fpname:=curl` exact |
 | `bytes` `up` `down` `pkts` `dur` `period` `retr` | Numeric: `bytes>1MB`, `dur>10m`, `period>30s`, `retr>0` (segments sent again or never seen) |
 | `end:` | How a TCP stream ended: `open` `closed` `reset` `refused` `unanswered` |
 | `t` | Time: `t>120` (seconds into the capture), `t:10:00-10:05`; clock times are local unless a zone follows: `t>10:00Z`, `t<10:00+01:00` |
 | `tun:` `tid:` `vlan:` | Tunnel type or tunnel endpoint, tunnel id (`tid:5001`), VLAN id |
 | `stream:` | Stream numbers (the first column): `stream:12,15`, `stream:0-3` |
-| `is:` | `lead` `noise` `rare` `beacon` `rarefp` `thin` `scan` `syn` `bad` `badfp` `internal` `external` `inbound` `offport` `login` `selfsigned` `damaged` `tunnel` `frag` `upload` `dnstun` `icmptun` `guess` `fanout` |
+| `is:` | `lead` `noise` `rare` `beacon` `rarefp` `thin` `scan` `syn` `bad` `badfp` `internal` `external` `inbound` `offport` `login` `selfsigned` `damaged` `tunnel` `frag` `upload` `dnstun` `icmptun` `guess` `fanout` `drop` `certname` `expired` `nxdomain` `roast` `long` |
 | `find:` `text:` `hex:` `bits:` `b64:` `re:` | Packet contents, see below |
 
 Values with spaces or parentheses go in double quotes.
 
 | Flag | Marks |
 | --- | --- |
-| `lead` | One of `login` `upload` `scan` `dnstun` `icmptun` `selfsigned` `bad` `badfp` `guess` `fanout`, or a pair: `beacon` and `rare`, `thin` and `rare`, `offport` and `external` |
+| `lead` | One of `login` `upload` `scan` `dnstun` `icmptun` `selfsigned` `bad` `badfp` `guess` `fanout` `drop` `nxdomain` `roast`; a pair: `beacon` and `rare`, `thin` and `rare`, or `external` with `offport`, `certname` or `expired`; or BitTorrent, Stratum, SOCKS, IRC, VNC, RDP or Telnet to an outside server |
 | `beacon` | Seven or more connections from one client to one name or server and port at a steady interval, shared by at most two clients; not NTP on 123 |
 | `rare` | An outside server that at most two clients reach, by address and by name; not DNS on 53 or NTP on 123 |
 | `scan` | Unanswered connections of one client: 50 host and port pairs, 40 ports of one host, or one port on 25 hosts |
 | `login` | Credentials in the clear, also Telnet password prompts, HTTP Basic and form posts with a password field |
 | `dnstun` | 20 or more long names under one domain, carrying 24 B each on average |
 | `external` `inbound` | The server is outside; an outside client reaches an inside server |
-| `guess` | 20 sessions of one client to one login service of a server within 5 minutes |
+| `guess` | 20 sessions of one client to one login service of a server within 5 minutes, 10 with a refused login to one server within 5 minutes, or one login service (not SMTP on 25) tried on 10 servers, at most three sessions each |
 | `fanout` | One client to three or more inside hosts on remote-admin ports (SSH, Telnet, SMB, RDP, VNC, WinRM) |
+| `drop` | A program sent over HTTP or SMB, or a program or archive that an outside server sends as text or media |
+| `certname` | A certificate that does not cover the name asked for |
+| `expired` | A certificate used outside its dates |
+| `nxdomain` | 50 names that do not exist, asked for by one client within 10 minutes |
+| `roast` | Kerberos tickets with RC4 alone for five services, asked for by one client within 10 minutes |
+| `long` | Open for an hour or more to a `rare` server |
+
+### Fingerprint lists
+
+`database/fp.txt` labels JA3 and HASSH values of known software, from two lists by Salesforce. Your own lists are
+`fp.txt` and `badfp.txt` in `~/.config/trawl/`, or in the folder `TRAWL_CONFIG` names: one fingerprint per line, an
+optional label after it, an optional kind before it (`ja4:<value> label`). `python database/fetch_fp.py` adds
+[FoxIO's JA4+ mapping](https://github.com/FoxIO-LLC/ja4) (FoxIO License 1.1, non-commercial) and the
+[abuse.ch JA3 list](https://sslbl.abuse.ch) (abuse.ch terms of use) to them.
 
 ## Pattern search
 
@@ -206,10 +225,11 @@ surroundings; opening a hit jumps to the packet with the bytes highlighted.
 | `hex:"\|16 03\|GET\|0d 0a\|"` | Hex and text mixed |
 | `bits:"1101xxxx 10101101"` | Bit by bit, `x` for either |
 | `b64:secret` | The text as it appears inside base64, at any alignment, not across a line break |
-| `re:"/pass(word)?=\w+/i"` | Regular expression over the bytes of a packet |
+| `re:"/pass(word)?=\w+/i"` | Regular expression over the bytes, `^` and `$` are the start and end of a packet |
 
-The whole captured frame is searched, headers included. Expressions with backreferences or lookbehind are slower;
-they stop with `took too long` after 30 s plus 1 s per 20,000 packets.
+The whole captured frame is searched, headers included. A match across packets is listed once, at the packet it starts
+in. With keys loaded, decrypted TLS, DTLS and QUIC is searched as well. Expressions with backreferences or
+lookbehind are slower; they stop with `took too long` after 30 s plus 1 s per 20,000 packets.
 
 ## Comparing two captures
 
@@ -225,17 +245,21 @@ count in each, and a summary of the overlap per kind:
 
 Selecting a row filters on it. The capture switch in the header applies the same filter to either file.
 
-## Decrypting TLS
+## Decrypting TLS, DTLS and QUIC
 
-With a key log (the file browsers and many tools write when `SSLKEYLOGFILE` is set), TLS sessions are opened:
+With a key log (the file browsers and many tools write when `SSLKEYLOGFILE` is set), TLS, DTLS and QUIC sessions are
+opened:
 
-- the stream tab shows what was said inside TLS, with a switch back to the raw bytes;
-- items are read from the inside: HTTP/1 and HTTP/2 requests and files, mail, logins and TLS 1.3 certificates;
+- the stream tab shows what was said inside, with a switch back to the raw bytes;
+- items are read from the inside: HTTP/1, HTTP/2 and HTTP/3 requests and files, mail, logins and TLS 1.3 certificates;
 - a protocol that switches to TLS on the way (STARTTLS in SMTP, IMAP, POP3) is read through.
 
 Give the key log with `--keylog FILE`, pick it in the open dialog, or drop it on the page. Keys embedded in a pcapng
-(as Wireshark writes them) are used automatically. Supported: TLS 1.0 to 1.3 with AES-GCM, ChaCha20-Poly1305 and
-AES-CBC suites. Decryption happens per stream when it is opened; pattern search does not look inside TLS.
+(as Wireshark writes them) are used automatically. The server's RSA private key (PEM, not encrypted) is given the same
+way; it opens sessions with RSA key exchange up to TLS 1.2, DTLS included.
+
+Supported: TLS 1.0 to 1.3, DTLS 1.0 and 1.2, and QUIC versions 1, 2 and draft-29, with AES-GCM, AES-CCM and
+ChaCha20-Poly1305 suites, and AES-CBC up to TLS 1.2. Decryption happens per stream when it is opened or searched.
 
 ## Use from an LLM (MCP)
 
@@ -283,7 +307,7 @@ All tools are read-only. Frames are numbered from 1, as in Wireshark. Times of d
 | `--engine auto\|rust\|python` | Scanning engine |
 | `--max-flows N` | Upper limit on tracked streams (default 4,000,000 with the core, 1,000,000 without); packets beyond it go to one `flow limit` row and a warning |
 | `--dir PATH` | Folder the file dialog starts in |
-| `--keylog FILE` | TLS key log to decrypt sessions with |
+| `--keylog FILE` | TLS key log or RSA private key to decrypt sessions with |
 | `--mcp` | Run as an MCP server |
 | `--export FILE` `--filter Q` | Write what the filter matches and exit: packets as `.pcap`, streams as `.csv` or `.json` |
 | `--build` | Build the Rust core |
@@ -294,11 +318,13 @@ Tests: `python -m pytest tests`
 
 ## Limitations
 
-- TLS is decrypted only with a key log; QUIC, DTLS, SSH and IPsec payloads are not decrypted. Pattern search and
-  comparison work on the bytes as captured.
-- Pattern search and comparison see IP fragments as they lie in the capture, not the reassembled datagram.
-- Regular expressions are applied per packet; a match across packets requires a `text:` or `hex:` term and segments
-  captured in order.
+- TLS, DTLS and QUIC are decrypted only with a key log or, for RSA key exchange up to TLS 1.2, the server's private
+  key. SSL 3.0, DTLS 1.3, SSH and IPsec payloads are not decrypted.
+- A QUIC connection needs its ClientHello in the capture and is not followed to another address or port.
+- Matches across packets follow TCP sequence numbers and reassembled IP fragments; they are not joined over a lost
+  segment. A regular expression reaches back at most 1,024 bytes into earlier packets.
+- Search in decrypted streams covers the first 64 MB of a stream; HTTP/2 and HTTP/3 headers and compressed bodies are
+  searched as sent. Comparison works on the bytes as captured.
 - Lost segments are reported as gaps, not reconstructed.
 
 ## Data sources and licences
@@ -307,7 +333,9 @@ Tests: `python -m pytest tests`
 - JA4+ by [FoxIO](https://github.com/FoxIO-LLC/ja4). JA4: BSD 3-Clause; the other JA4+ methods: FoxIO License 1.1.
 - Bad addresses: originally [stamparm/ipsum](https://github.com/stamparm/ipsum), extended from other sources
   (`database/badip.txt`, replaceable with your own list).
-- Bad fingerprints: your own list in `database/badfp.txt`.
+- Known fingerprints: [salesforce/ja3](https://github.com/salesforce/ja3) and
+  [salesforce/hassh](https://github.com/salesforce/hassh) (`database/fp.txt`), both BSD 3-Clause, texts in `database/`.
+- Bad fingerprints: your own list in `database/badfp.txt` or `~/.config/trawl/badfp.txt`.
 
 trawl itself is released under the MIT licence, see [LICENSE](LICENSE).
 

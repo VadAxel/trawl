@@ -41,7 +41,7 @@ def _export(args):
     """Scan, filter, write a file: the app without the page."""
     import time
 
-    from . import decode, export
+    from . import decode, export, tlsdec
     from .engine_py import CaptureError
     from .search import FilterError, Pending
     from .session import open_session
@@ -59,6 +59,10 @@ def _export(args):
         session = open_session(store, args.pcap)
         session.reader = decode.PacketReader(plain, store.meta)
         session.capture = plain
+        session.keys = tlsdec.KeyLog(tlsdec.secrets_of_pcapng(plain))
+        if args.keylog:
+            with open(args.keylog, "rb") as fh:
+                session.keys.add(fh.read(256 << 20))
         for line in session.summary()["warnings"]:
             sys.stderr.write("trawl: %s\n" % line)
         while True:
@@ -94,7 +98,7 @@ def main(argv=None):
     p.add_argument("--max-flows", type=_number(16, 1 << 40), default=None, metavar="N")
     p.add_argument("--dir", default=None, help="folder the open dialog starts in")
     p.add_argument("--mcp", action="store_true", help="serve tools for an LLM client on stdin/stdout (Model Context Protocol)")
-    p.add_argument("--keylog", metavar="FILE", help="TLS key log (SSLKEYLOGFILE) to decrypt sessions with")
+    p.add_argument("--keylog", metavar="FILE", help="TLS key log (SSLKEYLOGFILE) or RSA private key (PEM) to decrypt sessions with")
     p.add_argument("--export", metavar="FILE", help="save what --filter matches and exit: packets (.pcap), or the "
                                                     "streams as .csv or .json")
     p.add_argument("--filter", default="", metavar="Q", help="filter for --export (default: everything)")

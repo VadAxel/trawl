@@ -10,11 +10,14 @@
     decode        packets on demand: field tree, hex, stream
     extract       what a session carried: files, certificates, keys, logins, mail
     x509          certificate fields
-    tlsdec        TLS decryption with a key log, HTTP/2 inside it
+    tlsdec        TLS and DTLS decryption with a key log or an RSA key, HTTP/2 inside it
+    quicdec       QUIC decryption with a key log
+    h3            HTTP/3 inside it
     pattern       search terms -> bytes and masks
     rxprog        a regular expression as a program the Rust core runs
     content       reference search and digest passes over the packets
     search        runs those in the background, keeps the results beside the scan
+    opened        the same search in what the keys of TLS, DTLS and QUIC streams open
     compare       what two captures have in common
     simsig        similarity signature of how a stream begins
     export        what a filter matches as pcap, CSV or JSON

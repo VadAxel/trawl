@@ -339,7 +339,8 @@ def _child(cert, key, out):
                    "cipher": peer.client.cipher()[0]}, fh)
 
 
-@pytest.mark.parametrize("suite", ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"])
+@pytest.mark.parametrize("suite", ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
+                                   "TLS_AES_128_CCM_SHA256", "TLS_AES_128_CCM_8_SHA256"])
 def test_tls13_suites(pki, tmp_path, suite):
     """ssl has no way to pick a TLS 1.3 suite; an OpenSSL configuration file does, in a process of its own."""
     conf = tmp_path / "openssl.cnf"
@@ -373,11 +374,16 @@ TLS12 = [
     ("ECDHE-RSA-AES128-SHA256", 0xC027, "rsa", False), ("ECDHE-RSA-AES256-SHA384", 0xC028, "rsa", False),
     ("ECDHE-ECDSA-AES128-SHA", 0xC009, "ec", False), ("ECDHE-ECDSA-AES256-SHA", 0xC00A, "ec", False),
     ("ECDHE-ECDSA-AES128-SHA256", 0xC023, "ec", False), ("ECDHE-ECDSA-AES256-SHA384", 0xC024, "ec", False),
+    ("AES128-CCM", 0xC09C, "rsa", False), ("AES256-CCM", 0xC09D, "rsa", False), ("AES128-CCM8", 0xC0A0, "rsa", False), ("AES256-CCM8", 0xC0A1, "rsa", False),
+    ("DHE-RSA-AES128-CCM", 0xC09E, "rsa", True), ("DHE-RSA-AES256-CCM", 0xC09F, "rsa", True),
+    ("DHE-RSA-AES128-CCM8", 0xC0A2, "rsa", True), ("DHE-RSA-AES256-CCM8", 0xC0A3, "rsa", True),
+    ("ECDHE-ECDSA-AES128-CCM", 0xC0AC, "ec", False), ("ECDHE-ECDSA-AES256-CCM", 0xC0AD, "ec", False),
+    ("ECDHE-ECDSA-AES128-CCM8", 0xC0AE, "ec", False), ("ECDHE-ECDSA-AES256-CCM8", 0xC0AF, "ec", False),
 ]
 
 
 def test_every_suite_is_in_a_test():
-    assert {s for _, s, _, _ in TLS12} | {0x1301, 0x1302, 0x1303} == set(tlsdec.SUITES)
+    assert {s for _, s, _, _ in TLS12} | set(range(0x1301, 0x1306)) | set(range(0xC0A4, 0xC0AC)) == set(tlsdec.SUITES)
 
 
 @pytest.mark.parametrize("name,suite,cert,dh", TLS12, ids=[t[0] for t in TLS12])
@@ -800,14 +806,14 @@ def test_renegotiation():
 def test_a_renegotiation_to_a_suite_that_is_not_supported():
     f = Fake12().handshake(0xC02F, b"")
     f.send(0, 23, b"before")
-    hello = b"\x03\x03" + bytes(32) + b"\x00" + struct.pack(">HHH", 4, 0xC09C, 0x00FF) + b"\x01\x00\x00\x00"
+    hello = b"\x03\x03" + bytes(32) + b"\x00" + struct.pack(">HHH", 4, 0xC050, 0x00FF) + b"\x01\x00\x00\x00"
     f.send(0, 22, Fake13.message(1, hello))
-    f.send(1, 22, Fake13.message(2, b"\x03\x03" + bytes(33) + struct.pack(">HB", 0xC09C, 0) + b"\x00\x00"))
+    f.send(1, 22, Fake13.message(2, b"\x03\x03" + bytes(33) + struct.pack(">HB", 0xC050, 0) + b"\x00\x00"))
     for side in (0, 1):
         f.send(side, 20, b"\x01")
         f.send(side, 23, b"never read")
     r = decrypt(*f.streams(), KeyLog(f.lines[0]), f.order)
-    assert r.ok and r.data == (b"before", b"") and r.why == "TLS_RSA_WITH_AES_128_CCM (0xc09c) not supported"
+    assert r.ok and r.data == (b"before", b"") and r.why == "TLS_RSA_WITH_ARIA_128_GCM_SHA256 (0xc050) not supported"
 
 
 def test_a_draft_of_tls13_is_named():
@@ -819,9 +825,9 @@ def test_a_draft_of_tls13_is_named():
     raw = b"\x16\x03\x01" + struct.pack(">H", len(hello) + 4) + Fake13.message(2, hello)
     r = decrypt(bytes(f.raw[0]), raw, f.log())
     assert not r.ok and r.why == "TLS 1.3 draft 20 not supported" and r.version == 0x7F14
-    raw = bytes(f.raw[1]).replace(bytes(32) + struct.pack(">HB", 0x1301, 0), bytes(32) + struct.pack(">HB", 0x1304, 0))
+    raw = bytes(f.raw[1]).replace(bytes(32) + struct.pack(">HB", 0x1301, 0), bytes(32) + struct.pack(">HB", 0x1306, 0))
     r = decrypt(bytes(f.raw[0]), raw, f.log())
-    assert not r.ok and r.why == "TLS_AES_128_CCM_SHA256 (0x1304) not supported"
+    assert not r.ok and r.why == "suite 0x1306 not supported"
 
 
 def test_when_the_plaintext_arrived():

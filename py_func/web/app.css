@@ -40,7 +40,7 @@ button:hover { background: var(--hover); }
 .row .mark { color: var(--warning); font-weight: 600; }
 .row .m0 { color: var(--muted); }
 .row .m1 { background: rgba(250,178,25,.32); border-radius: 2px; }
-#phex b.hit { background: rgba(250,178,25,.38); }
+#phex b.hit, #sbody b.hit { background: rgba(250,178,25,.38); }
 #lserr.note { color: var(--muted); }
 #counts { color: var(--muted); white-space: nowrap; }
 #fbox { flex: 3 1 300px; min-width: 160px; display: flex; flex-wrap: wrap; align-items: center; gap: 3px; background: var(--surface); border: 1px solid var(--grid); border-radius: 5px; padding: 2px 4px; }

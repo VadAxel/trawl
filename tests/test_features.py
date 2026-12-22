@@ -339,7 +339,7 @@ def test_protocols_are_named_from_the_payload(tmp_path):
     names = {r[30]: r[6] for r in rows}
     assert names["nbns"] == "FILESERVER" and names["llmnr"] == "fileserver" and names["mdns"] == "printer.local"
     assert s.host_name[s.ip_text.index("10.1.1.77")] == "laptop-7"
-    assert set(detect.__dict__[a.upper()] for a in APPS[1:]) == set(range(1, len(APPS)))
+    assert set(detect.__dict__[a.upper().replace("-", "_")] for a in APPS[1:]) == set(range(1, len(APPS)))
 
 
 def test_self_signed_and_mid_stream(tmp_path):

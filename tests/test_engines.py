@@ -1496,7 +1496,7 @@ import shutil
 import sys
 
 from py_func import content, simsig
-from tests import test_content
+from tests import test_content, test_search_borders
 from tests.test_extract import Conn
 
 FF = b"\xff"
@@ -1684,20 +1684,31 @@ def _streams(path, rnd, fmt="pcap", flows=30, **kw):
         return said, fh.read()
 
 
-@pytest.mark.parametrize("name", sorted(n for n in dir(test_content) if n.startswith(("test_search", "test_digest"))
-                                        and list(inspect.signature(getattr(test_content, n)).parameters) == ["tmp_path"]))
-def test_content_tests_with_both_engines(tmp_path, monkeypatch, name):
-    """What tests/test_content.py searches and digests, by the core as well."""
+def _content_tests():
+    for module in (test_content, test_search_borders):
+        for name, test in sorted(vars(module).items()):
+            if name.startswith("test_") and list(inspect.signature(test).parameters) == ["tmp_path"]:
+                if module is test_search_borders or name.startswith(("test_search", "test_digest")):
+                    yield pytest.param(module, name, id=name)
+
+
+@pytest.mark.parametrize("module,name", _content_tests())
+def test_content_tests_with_both_engines(tmp_path, monkeypatch, module, name):
+    """What tests/test_content.py and tests/test_search_borders.py search and digest, by the core as well."""
     seen = []
     search, digest = content.search, content.digest
 
     def both_search(path, folder, patterns, out, progress=None, cancel=None, limit=content.MAX_HITS, regexes=()):
         got = search(path, folder, patterns, out, progress, cancel, limit, regexes)
-        code, lines = _core("search", path, folder, _spec(out + ".patterns", patterns), out + ".core", "--limit", limit)
+        programs = [rxprog.compile(r) for r in regexes]
+        if None in programs:
+            programs = []
+        spec = _rx_file(out + ".patterns", programs, patterns)
+        code, lines = _core("search", path, folder, spec, out + ".core", "--limit", limit)
         assert code == 0, lines
         with open(out, "rb") as fh:
             raw = fh.read()
-        if regexes:
+        if len(programs) < len(regexes):
             words = struct.unpack("<%dI" % (len(raw) // 4), raw)
             keep = [words[i:i + 3] for i in range(0, len(words), 3) if words[i + 2] >> 16 < len(patterns)]
             raw = b"".join(struct.pack("<III", *k) for k in keep)
@@ -1718,7 +1729,7 @@ def test_content_tests_with_both_engines(tmp_path, monkeypatch, name):
 
     monkeypatch.setattr(content, "search", both_search)
     monkeypatch.setattr(content, "digest", both_digest)
-    getattr(test_content, name)(tmp_path)
+    getattr(module, name)(tmp_path)
     assert seen
 
 
@@ -1890,11 +1901,11 @@ def test_search_datagrams_and_other_frames_do_not_join(tmp_path):
     w.write(2.0, eth(ipv4(ip4("10.0.2.1"), ip4("198.51.100.3"), 6, tcp(5000, 6000, 0x18, secret[9:], seq=10))))
     w.close()
     hits, _ = same_search(path, tmp_path, [(secret, FF * len(secret))])
-    assert [(h[0], h[3], h[4]) for h in hits] == [(1, len(secret) - 9, True)]
+    assert hits == []
 
 
 def test_search_repeated_and_shuffled_segments(tmp_path):
-    """Packets are taken as they come: whatever that gives, both engines give the same."""
+    """Copies are passed over, segments wait for the ones before them, and nothing joins past a lost one."""
     secret = b"0123456789abcdefghijklmnopqrstuvwxyz"
     path = tmp_path / "c.pcap"
     w = CaptureWriter(str(path))
@@ -1917,8 +1928,8 @@ def test_search_forgets_the_seams_when_there_are_too_many(tmp_path, others, join
     w = CaptureWriter(str(path))
     head = struct.Struct("<IIII").pack
 
-    def seg(src, dst, sport, dport, data):
-        return eth(ipv4(src, dst, 6, tcp(sport, dport, 0x18, data)))
+    def seg(src, dst, sport, dport, data, seq=1):
+        return eth(ipv4(src, dst, 6, tcp(sport, dport, 0x18, data, seq=seq)))
 
     x, y, srv = ip4("10.9.0.1"), ip4("10.9.0.2"), ip4("203.0.113.9")
     w.write(1.0, seg(x, srv, 40000, 80, secret[:11]))
@@ -1932,12 +1943,12 @@ def test_search_forgets_the_seams_when_there_are_too_many(tmp_path, others, join
         frame = back if i & 1 else there
         out.write(head(2, i, len(frame), len(frame)) + frame)
     w.packets += others
-    w.write(3.0, seg(x, srv, 40000, 80, secret[11:]))
+    w.write(3.0, seg(x, srv, 40000, 80, secret[11:], 12))
     w.write(4.0, seg(y, srv, 40000, 80, secret[:11]))
-    w.write(4.1, seg(y, srv, 40000, 80, secret[11:]))
+    w.write(4.1, seg(y, srv, 40000, 80, secret[11:], 12))
     w.close()
     hits, _ = same_search(path, tmp_path, [(secret, FF * len(secret))])
-    assert [(h[0], h[3], h[4]) for h in hits] == ([(others + 1, 11, True)] if joined else []) + [(others + 3, 11, True)]
+    assert [(h[0], h[3], h[4]) for h in hits] == ([(0, 11, True)] if joined else []) + [(others + 2, 11, True)]
 
 
 PRINT = bytes(range(0x21, 0x7F))
@@ -2094,7 +2105,7 @@ def test_frames_longer_than_the_cap(tmp_path):
 
 def test_second_passes_on_other_headers(tmp_path):
     """The pcap variant with 24-byte record headers, and nanosecond stamps."""
-    frames = [eth(ipv4(feat.A, feat.B, 6, tcp(1024 + i % 5, 80, 0x18, b"<%04d> some words, and more of them" % i, seq=1 + 40 * i)))
+    frames = [eth(ipv4(feat.A, feat.B, 6, tcp(1024 + i % 5, 80, 0x18, b"<%04d> some words, and more of them" % i, seq=1 + 35 * (i // 5))))
               for i in range(300)]
     path = tmp_path / "m.pcap"
     _modified_pcap(str(path), frames)
@@ -2542,8 +2553,8 @@ def test_fragments_of_ipv6_and_in_tunnels(tmp_path):
         (5004, 10): (3, 0, FRAGMENTED, "vxlan 9"), (5005, 4): (3, 0, FRAGMENTED, "gre 3")}
 
 
-def test_second_passes_take_fragments_as_they_lie(tmp_path):
-    """Search and digest read frames: a later fragment is bytes of its flow, not a payload, and joins nothing."""
+def test_second_passes_put_fragments_together(tmp_path):
+    """A match over two fragments is found once, where it starts; the digest has the datagram as one payload."""
     a, b = ip4("10.0.0.1"), ip4("10.0.0.2")
     body = bytearray(b"0123456789abcdef" * 150)
     body[1100:1116] = b"NEEDLE-IN-SECOND"
@@ -2556,9 +2567,9 @@ def test_second_passes_take_fragments_as_they_lie(tmp_path):
         w.write(200.0 + i, eth(ipv4(a, b, 17, udp(5000, 7000, b"plain datagram no. %d" % i))))
     w.close()
     hits, _ = same_search(path, tmp_path, [(b"NEEDLE-IN-SECOND", FF * 16), (b"OVER-THE-CUT", FF * 12), (b"plain", FF * 5)])
-    assert [(h[0], h[2]) for h in hits] == [(1, 0), (4, 2), (5, 2), (6, 2)]
+    assert [(h[0], h[2]) for h in hits] == [(1, 0), (1, 1), (4, 2), (5, 2), (6, 2)]
     tables = same_digest(path, tmp_path)
-    assert sum(v[0] for v in tables["payload"].values()) == 1 and tables["flow"][0]
+    assert list(tables["payload"].values()) == [(1, 0, 42, 2400)] and tables["flow"][0]
     assert {v[1] for kind in ("payload", "prefix", "head", "string") for v in tables[kind].values()} <= {0, 4, 5, 6}
 
 
@@ -2980,7 +2991,7 @@ def test_similarity_signatures(tmp_path):
     for p in _frag4(ip4("10.0.0.5"), ip4("10.0.9.9"), 17, udp(41004, 9000, a[:400]), 64, 7):
         clock[0] += 0.001
         w.write(clock[0], eth(p))
-    want[41004] = [bytearray(a[:56]), bytearray()]
+    want[41004] = [bytearray(a[:400]), bytearray()]
     dgram(41004, 0, a[400:500]), dgram(41004, 1, b[:50])
     for vni, data in ((1, a[:100]), (2, b[:100])):
         dgram(41005, 0, data, wrap=lambda p, vni=vni: ipv4(ip4("192.0.2.1"), ip4("192.0.2.2"), 17, synth.vxlan(eth(p), vni)))
@@ -3287,6 +3298,70 @@ def test_one_byte_things_take_what_python_takes():
             assert takes == {v for v in range(256) if rx.fullmatch(bytes((v,)))}, (src, flags)
 
 
+@pytest.mark.parametrize("seed", range(6))
+def test_search_and_digest_across_borders_fuzzed(tmp_path, seed):
+    """Fragments, late, repeated, overlapping and lost segments: patterns and expressions, whole captures and damaged ones."""
+    rnd = random.Random(4300 + seed)
+    fmt = "pcapng" if seed % 2 else "pcap"
+    path = tmp_path / ("c." + fmt)
+    kw = {"snaplen": 90} if seed == 5 else {}
+    _, said = test_search_borders.conversations(path, rnd, flows=40, fmt=fmt, **kw)
+    raw = path.read_bytes()
+    for round_no in range(4):
+        if round_no:
+            data = raw
+            for _ in range(rnd.choice((1, 2, 8))):
+                data = _damage(rnd, data)
+            path.write_bytes(data)
+        a, b = os.path.join(str(tmp_path), "x-py"), os.path.join(str(tmp_path), "x-rs")
+        shutil.rmtree(a, ignore_errors=True)
+        shutil.rmtree(b, ignore_errors=True)
+        if same(path, tmp_path) is None:
+            continue
+        for _ in range(3):
+            patterns, limit = _patterns(rnd, raw, said)
+            _search_both(path, a, b, tmp_path, patterns, limit)
+            own = [re.compile(src, re.DOTALL | flags) for src, flags in rnd.sample(_BORDER_RX, 5)]
+            for regexes in (own, _random_regexes(rnd, 12, wide=False)):
+                _regex_both(path, a, b, tmp_path, regexes, patterns=patterns[:1], limit=rnd.choice((None, None, 5, 300)))
+        _digest_both(path, a, b)
+        hits, _ = _search_both(path, a, b, tmp_path, [(b"><", FF * 2)])
+        assert round_no or sum(h[4] for h in hits) > 5
+
+
+_BORDER_RX = [(rb"<\d+:[^>]*>", 0), (rb"\w+", 0), (rb"[a-c]+[XYZ]", re.I), (rb"(?m)^\w+", 0), (rb"\b\w+>$", 0), (rb"\d:.*?>", 0),
+              (rb"<(?!1)\d+", 0), (rb"(?=<\d\d)<.{4,40}", 0), (rb"(?:[a-c ]{2})+", re.I), (rb">+<|\n", 0), (rb"[^>]*>", 0),
+              (rb"\B\w\w\b", 0), (rb".*b>", 0), (rb"[^<]+?XY", 0), (rb"(?:[a-c]*)[XYZ]\b", 0), (rb"\w{2,}(?=>)", 0), (rb"[^>]*$", 0), (rb"a*?b", 0), (rb"(?:<\d+:[^<]*){2,}", 0), (rb"\d{4}", 0), (rb"<[^>]+\Z", 0), (rb"XYZ|Y.|a", re.I)]
+
+
+def test_search_bounds_are_the_same(tmp_path):
+    """A hold that fills up, many open datagrams, one with too many fragments, and first segments waiting beyond the budget."""
+    path = tmp_path / "c.pcap"
+    w = CaptureWriter(str(path))
+    lost = [tcp(41000, 80, 0x18, b"%05d:" % k * (200 if k % 7 else 1), seq=1 + 1300 * k) for k in range(300) if k % 90]
+    for k, body in enumerate(lost):
+        w.write(1.0 + k, eth(ipv4(feat.A, feat.B, 6, body)))
+    words = b"".join(b"%06d," % k for k in range(1200))
+    for step in (1, -1):
+        for at in list(range(0, len(words), 8))[::step]:
+            w.write(400.0, eth(ipv4(feat.A, feat.B, 17, words[at:at + 8], frag=(at >> 3) | (0x2000 if at + 8 < len(words) else 0), ident=step & 9)))
+    for part in (0, 1):
+        for k in list(range(content.DATAGRAMS + 40))[::-1 if part else 1]:
+            body = udp(5000, 6000, b"%06d" % k + b"SPLIT-HERE")
+            w.write(500.0, eth(ipv4(feat.A, feat.B, 17, body[part * 16:][:16 if not part else 99], frag=0x2000 if not part else 2, ident=100 + k)))
+    block = bytes(range(33, 97)) * 700
+    for k in range(content.HELD_BYTES // len(block) + 30):
+        src = ip4("10.8.%d.%d" % (k >> 8, k & 255))
+        for at in ((len(block), 0) if k % 3 else (0,)):
+            w.write(600.0 + k, eth(ipv4(src, feat.B, 6, tcp(1000, 80, 0x18, block, seq=1 + at))))
+    w.close()
+    a, b = _scanned(path, tmp_path, "x")
+    patterns = [(p, FF * len(p)) for p in (b":00", b"SPLIT-HERE", b"`!", b"0,0", b"00:0000")]
+    assert {h[2] for h in _search_both(path, a, b, tmp_path, patterns, tag="x")[0] if h[4]} >= {1, 2, 3}
+    _regex_both(path, a, b, tmp_path, [re.compile(rb"\d{5}:\d", re.DOTALL), re.compile(rb"\d{6},", re.DOTALL)], tag="x")
+    _digest_both(path, a, b)
+
+
 def test_regex_search_through_the_engine(tmp_path, monkeypatch):
     """engine.search: the core runs what it can, Python the rest, and what costs the core too much."""
     rnd = random.Random(32)
@@ -3325,6 +3400,51 @@ from py_func import session as session_mod
 from py_func.session import Session
 
 
+def _lens_facts(rnd, flow, inside, outside, scale):
+    """Streams with every fact of the scan, and about as many of them in about as short a time as the lenses ask for."""
+    from tests import test_marks_facts as facts
+
+    def runs(least, window):
+        for n in range(1 + 5 * scale):
+            sure = n == 0
+            count = least + (2 if sure else rnd.choice((-2, -1, 0, 0, 1, 5)))
+            step = window / (least - 1) * (0.5 if sure else rnd.choice((0.5, 0.999, 1.0, 1.001, 2.0)))
+            start = 12000.0 + rnd.random() * 2000
+            yield rnd.choice(inside), rnd.choice(inside + outside), [(k, start + k * step) for k in range(count)]
+
+    refused = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+    asked = b"GET /a HTTP/1.1\r\nHost: a.example\r\nAuthorization: Basic YTpi\r\n\r\n"
+    for c, s, times in runs(session_mod.DENIED_MIN, session_mod.DENIED_WINDOW):
+        for _, at in times:
+            flow(at, c, s, rnd.choice((80, 8080)), hello=asked, reply=refused)
+    for c, s, times in runs(session_mod.ROAST_SERVICES, session_mod.ROAST_WINDOW):
+        for k, at in times:
+            for service in {k, rnd.randrange(k + 1)}:
+                flow(at, c, s, 88, hello=facts._nbss(facts._tgs(service=("HTTP", "s%d.example" % service))))
+    for n, (c, s, times) in enumerate(runs(session_mod.NXDOMAIN_NAMES, session_mod.NXDOMAIN_WINDOW)):
+        for k, at in times:
+            name = "n%d.gone%d.example" % (k, n)
+            flow(at, c, s, 53, proto=17, hello=synth.dns_query(name), reply=synth.dns_response(name, [], rcode=3))
+    servers, sessions = session_mod.SPRAY_SERVERS, session_mod.SPRAY_SESSIONS
+    for n in range(1 + 5 * scale):
+        c, port = rnd.choice(inside), rnd.choice(session_mod.GUESS_PORTS if n else session_mod.SPRAY_PORTS)
+        for k in range(servers + (rnd.choice((-1, 0, 0, 1)) if n else 0)):
+            for _ in range(rnd.choice((1, 1, sessions, sessions + (1 if n else 0)))):
+                flow(16000.0 + rnd.random() * 9000, c, ip4("10.5.%d.%d" % (n, 1 + k)), port, answered=not n or rnd.random() < 0.97)
+    for n in range(8 * scale):
+        c, s = rnd.choice(inside), ip4("77.1.%d.%d" % (rnd.randrange(3), 1 + rnd.randrange(3)))
+        lasting = session_mod.LONG_SECONDS + (rnd.choice((-1.0, -0.004, -0.003, 0.0, 1.0)) if n else 1.0)
+        flow(17000.0 + rnd.random(), c, s, 443, up=9_000_000, down=9_000_000, extra=lasting, proto=rnd.choice((6, 17)) if n else 6)
+        for app in (b"\x13BitTorrent protocol" + bytes(48), b"\x05\x01\x00", b"NICK a\r\nUSER a 0 * :a\r\n"):
+            flow(18000.0 + rnd.random(), c, rnd.choice((s, rnd.choice(inside))), rnd.choice((6881, 1080, 6667)), hello=app)
+        hello = synth.tls_client_hello("www.a.example")
+        for reply in (facts._answer("text/plain", facts.PE), facts._answer("text/html", b"PK\x03\x04" + bytes(30))):
+            flow(19000.0 + rnd.random(), c, rnd.choice((s, rnd.choice(inside))), 80, hello=facts.GET, reply=reply)
+        for cert in (facts._cert(), facts._cert("www.a.example", start=b"690101000000Z", stop=b"690201000000Z")):
+            flow(1700000000.0 + rnd.random(), c, rnd.choice((s, rnd.choice(inside))), 443, hello=hello,
+                 reply=synth.tls_server_flight(False, 0xC02F, cert=cert))
+
+
 def _lens_capture(path, rnd, fmt="pcap", scale=1):
     """Flows around every limit of the lens pass: beacons with more and less jitter, scans and sweeps of about as
     many ports and hosts as it takes, uploads either way, pings, long thin flows, names and fingerprints few use,
@@ -3336,7 +3456,7 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
                for _ in range(12)]
     six = [synth.ip6("fd00::%x" % (1 + i)) for i in range(4)] + [synth.ip6("2a00:1450::%x" % (1 + i)) for i in range(4)]
 
-    def flow(t, c, s, port, cport=None, answered=True, up=60, down=60, proto=6, extra=0, hello=None):
+    def flow(t, c, s, port, cport=None, answered=True, up=60, down=60, proto=6, extra=0, hello=None, reply=None):
         cport = cport or rnd.randrange(1024, 65000)
         v6 = len(c) == 16
         ip = (lambda a, b, p, l4: synth.ipv6(a, b, p, l4)) if v6 else (lambda a, b, p, l4: ipv4(a, b, p, l4))
@@ -3346,11 +3466,11 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
             if answered:
                 frames.append((t + 0.001, eth(ip(s, c, 6, tcp(port, cport, 0x12)), ethertype=ether), None))
                 frames.append((t + 0.002, eth(ip(c, s, 6, tcp(cport, port, 0x18, hello or b"hi", seq=2)), ethertype=ether), up))
-                frames.append((t + 0.003 + extra, eth(ip(s, c, 6, tcp(port, cport, 0x18, b"ok", seq=2)), ethertype=ether), down))
+                frames.append((t + 0.003 + extra, eth(ip(s, c, 6, tcp(port, cport, 0x18, reply or b"ok", seq=2)), ethertype=ether), down))
         else:
-            frames.append((t, eth(ip(c, s, 17, udp(cport, port, b"ping")), ethertype=ether), up))
+            frames.append((t, eth(ip(c, s, 17, udp(cport, port, hello or b"ping")), ethertype=ether), up))
             if answered:
-                frames.append((t + 0.001 + extra, eth(ip(s, c, 17, udp(port, cport, b"pong")), ethertype=ether), down))
+                frames.append((t + 0.001 + extra, eth(ip(s, c, 17, udp(port, cport, reply or b"pong")), ethertype=ether), down))
 
     least, jitter = session_mod.BEACON_MIN, session_mod.BEACON_JITTER
     for _ in range(12 * scale):
@@ -3427,6 +3547,7 @@ def _lens_capture(path, rnd, fmt="pcap", scale=1):
             others = 0 if sure else fan_in + rnd.choice((-2, -1, 0))
             for client in [c] + [ip4("10.6.0.%d" % (1 + rnd.randrange(6))) for _ in range(max(0, others))]:
                 flow(9000.0 + rnd.random() * 50, client, s, port, answered=sure or rnd.random() < 0.9)
+    _lens_facts(rnd, flow, inside, outside, scale)
     for n in range(10):
         frames.append((7000.0 + n, eth(synth.arp_request(ip4("10.0.0.1"), ip4("10.0.0.2")), ethertype=0x0806), None))
         frames.append((7000.5 + n, eth(ipv4(rnd.choice(inside), ip4("10.0.0.255"), 17, udp(137, 137, bytes(50)))), None))
@@ -3461,8 +3582,10 @@ def test_lens_pass_by_the_core_gives_what_python_gives(tmp_path, monkeypatch, se
     _lens_capture(path, rnd, fmt="pcapng" if seed % 2 else "pcap")
     se = _lens_both(path, tmp_path, monkeypatch, max_flows=(1_000_000, 1_000_000, 300)[seed % 3])
     if seed % 3 != 2:
-        seen = ("thin", "rare", "beacon", "rarefp", "scan", "upload", "icmptun", "guess", "fanout")
+        seen = ("thin", "rare", "beacon", "rarefp", "scan", "upload", "icmptun", "guess", "fanout",
+                "drop", "certname", "expired", "nxdomain", "roast", "long")
         assert all(se.lens_counts[name] for name in seen), se.lens_counts
+        assert all(any(fact & bit for fact in se.store.fact) for bit in (1, 2, 4, 8, 16, 32, 64))
     assert not os.path.isdir(engine.CACHE) or not [name for name in os.listdir(engine.CACHE) if name.startswith("lens-")]
 
 

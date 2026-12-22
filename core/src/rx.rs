@@ -40,6 +40,7 @@ pub struct Program {
     lits: Vec<u8>,
     loops: usize,
     first: Option<[bool; 256]>,
+    lead: Option<One>,
 }
 
 /// What has to be undone or tried next when the way taken leads nowhere.
@@ -59,9 +60,19 @@ pub struct Machine {
     count: Vec<u32>,
     last: Vec<usize>,
     steps: u64,
+    open: bool,
 }
 
 pub struct TooMuch;
+
+/// The bytes [start, end) of a packet that other packets go on from: in [near, end) the places are noted where a
+/// match was tried that looked at the end, and `start` and `mark`, where what comes before may be something else.
+pub struct Watch {
+    pub start: usize,
+    pub near: usize,
+    pub end: usize,
+    pub mark: usize,
+}
 
 #[inline]
 fn word(b: u8) -> bool {
@@ -164,8 +175,11 @@ impl Program {
         if p != raw.len() || !matches!(code[n - 1], Ins::Match) {
             return None;
         }
-        let mut prog = Program { code, sets, lits, loops, first: None };
+        let mut prog = Program { code, sets, lits, loops, first: None, lead: None };
         prog.first = prog.begins();
+        if let Ins::Rep1 { one, most: FOREVER, .. } = prog.code[0] {
+            prog.lead = Some(one);
+        }
         Some(prog)
     }
 
@@ -215,18 +229,32 @@ impl Program {
         Some(first)
     }
 
+    /// Up to where no match starts either when none starts at `pos`: an expression that begins with a repeat
+    /// without an end went on from every place a later start in the same run could go on from.
+    pub fn barren(&self, data: &[u8], pos: usize) -> usize {
+        let Some(one) = self.lead else { return pos };
+        let run = data[pos..].iter().take_while(|b| self.takes(one, **b)).count();
+        (pos + run).min(data.len() - 1).max(pos)
+    }
+
     /// The matches of the expression in `data`, as Python's finditer walks it: the ones that are not
-    /// empty go to `found` as (start, length).
-    pub fn find(&self, data: &[u8], m: &mut Machine, mut found: impl FnMut(usize, usize)) -> Result<(), TooMuch> {
+    /// empty go to `found` as (start, length), and the places noted by `watch` to `open`.
+    pub fn find(
+        &self,
+        data: &[u8],
+        m: &mut Machine,
+        watch: Option<&Watch>,
+        mut found: impl FnMut(usize, usize),
+        mut open: impl FnMut(usize),
+    ) -> Result<(), TooMuch> {
         if data.is_empty() {
             return Ok(());
         }
-        m.steps = 0;
-        m.count.clear();
-        m.count.resize(self.loops, 0);
-        m.last.clear();
-        m.last.resize(self.loops, NOWHERE);
+        self.ready(m);
         let n = data.len();
+        let (near, stop) = watch.map_or((usize::MAX, 0), |w| (w.near, w.end));
+        let more = near < stop && stop < n;
+        let mut special = watch.map_or([usize::MAX; 2], |w| [w.start, w.mark]);
         let (mut from, mut advance) = (0usize, false);
         loop {
             let mut hit = None;
@@ -240,19 +268,52 @@ impl Program {
                         break;
                     }
                 }
-                if let Some(end) = self.run(data, 0, q, if advance && q == from { q } else { NOWHERE }, m, 0)? {
+                let again = advance && q == from;
+                m.open = more;
+                let end = self.run(data, 0, q, if again { q } else { NOWHERE }, m, 0)?;
+                if let Some(end) = end {
+                    if m.open && !again && q >= near && q < stop {
+                        open(q);
+                    }
                     hit = Some((q, end));
                     break;
                 }
-                q += 1;
+                let last = if q < n { self.barren(data, q) } else { q };
+                if m.open {
+                    (q.max(near)..stop.min(last + 1)).filter(|p| !again || *p > q).for_each(&mut open);
+                }
+                q = last + 1;
             }
-            let Some((start, end)) = hit else { return Ok(()) };
+            let Some((start, end)) = hit else { break };
             if end > start {
                 found(start, end - start);
+                special.iter_mut().filter(|p| start < **p && **p < end).for_each(|p| *p = usize::MAX);
             }
             advance = end == start;
             from = end;
         }
+        for p in special {
+            if p >= near && p < stop && self.first.map_or(true, |first| first[data[p] as usize]) {
+                open(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// To be called before the matches one packet is looked through for: they share the steps it may cost.
+    pub fn ready(&self, m: &mut Machine) {
+        m.steps = 0;
+        m.count.clear();
+        m.count.resize(self.loops, 0);
+        m.last.clear();
+        m.last.resize(self.loops, NOWHERE);
+    }
+
+    /// The match that starts at `pos`: where it ends, and whether more data could change that.
+    pub fn at(&self, data: &[u8], pos: usize, m: &mut Machine) -> Result<(Option<usize>, bool), TooMuch> {
+        m.open = false;
+        let end = self.run(data, 0, pos, NOWHERE, m, 0)?;
+        Ok((end, m.open))
     }
 
     /// Match from instruction `pc` at `pos`: where the match ends.  A match that would end at `not` does not count.
@@ -287,7 +348,10 @@ impl Program {
                     return Ok(Some(pos));
                 }
                 Ins::One(one) => {
-                    if pos < n && self.takes(one, data[pos]) {
+                    if pos >= n {
+                        m.open = true;
+                        false
+                    } else if self.takes(one, data[pos]) {
                         pos += 1;
                         pc += 1;
                         true
@@ -302,10 +366,12 @@ impl Program {
                         pc += 1;
                         true
                     } else {
+                        m.open |= n - pos < lit.len();
                         false
                     }
                 }
                 Ins::At(kind) => {
+                    m.open |= kind >= 2 && pos + 1 >= n;
                     let ok = match kind {
                         0 => pos == 0,
                         1 => pos == 0 || data[pos - 1] == b'\n',
@@ -339,6 +405,7 @@ impl Program {
                             k += 1;
                         }
                         m.steps += (k / 8) as u64;
+                        m.open |= k == room;
                         if k < least as usize {
                             false
                         } else {
@@ -349,7 +416,10 @@ impl Program {
                             pc += 1;
                             true
                         }
-                    } else if least as usize > room || !(0..least as usize).all(|k| self.takes(one, data[pos + k])) {
+                    } else if least as usize > room {
+                        m.open = true;
+                        false
+                    } else if !(0..least as usize).all(|k| self.takes(one, data[pos + k])) {
                         false
                     } else {
                         pos += least as usize;
@@ -435,7 +505,9 @@ impl Program {
                     }
                     Back::More(rep, at, have) => {
                         let Ins::Rep1 { one, most, .. } = self.code[rep as usize] else { continue };
-                        if at < n && self.takes(one, data[at]) {
+                        if at >= n {
+                            m.open = true;
+                        } else if self.takes(one, data[at]) {
                             if have + 1 < most {
                                 m.back.push(Back::More(rep, at + 1, have + 1));
                             }

@@ -6,7 +6,7 @@
                                \\xde\\xad  {0xde, 0xad}  { DE AD ?? EF }  d? ?e  de [2-4] ef  |de ad|GET|0d 0a|
     bits:1101xxxx 10101101     bit by bit, x for either
     b64:secret                 the text as it looks inside base64, at any alignment (not across a line break)
-    re:/pass(word)?=\\w+/i      a regular expression over the bytes of one packet
+    re:/pass(word)?=\\w+/i      a regular expression over the bytes of a packet and on into the next
 
 A Spec holds the alternatives as (bytes, mask) pairs, or the expression.
 """

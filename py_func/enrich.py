@@ -13,6 +13,11 @@ DEFAULT_GEO_DB = os.path.join(DATABASE_DIR, "db.mmdb")
 DEFAULT_BLOCKLIST = os.path.join(DATABASE_DIR, "badip.txt")
 
 
+def config_dir():
+    """The folder of the user's own lists."""
+    return os.path.expanduser(os.environ.get("TRAWL_CONFIG") or os.path.join("~", ".config", "trawl"))
+
+
 class MMDBError(Exception):
     pass
 

@@ -13,26 +13,32 @@ import sys
 import threading
 import time
 from array import array
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Sequence
 from itertools import accumulate, chain, compress, count, islice, repeat
 
-from . import enrich, pattern, simsig
-from .proto import (APPS, ETHERTYPES, HOME, IP_PROTOCOLS, NOISE_IP_PROTOCOLS, NOISE_PORTS, PORT_PROTOCOLS, SERVICES,
-                    shown)
+from . import detect, enrich, opened, pattern, simsig
+from .proto import (APP_NAMES, APPS, ETHERTYPES, HOME, IP_PROTOCOLS, NOISE_IP_PROTOCOLS, NOISE_PORTS, PORT_PROTOCOLS,
+                    SERVICES, shown)
 from .search import FilterError, Searcher
 from .store import FINGERPRINTS
 
 (NOISE, BAD, BADFP, RARE, BEACON, RAREFP, THIN, SCAN, UNANSWERED, EXTERNAL, INTERNAL, OFFPORT, LOGIN, DAMAGED,
- SELFSIGNED, TUNNEL, DNSTUN, ICMPTUN, UPLOAD, FRAGMENT, INBOUND, GUESS, FANOUT, LEAD) = (1 << i for i in range(24))
+ SELFSIGNED, TUNNEL, DNSTUN, ICMPTUN, UPLOAD, FRAGMENT, INBOUND, GUESS, FANOUT, LEAD, DROP, CERTNAME, EXPIRED,
+ NXDOMAIN, ROAST, LONG) = (1 << i for i in range(30))
 FLAGS = {"lead": LEAD, "noise": NOISE, "bad": BAD, "badfp": BADFP, "rare": RARE, "beacon": BEACON, "rarefp": RAREFP,
          "thin": THIN, "scan": SCAN, "syn": UNANSWERED, "external": EXTERNAL, "internal": INTERNAL,
          "offport": OFFPORT, "login": LOGIN, "damaged": DAMAGED, "selfsigned": SELFSIGNED, "tunnel": TUNNEL,
          "dnstun": DNSTUN, "icmptun": ICMPTUN, "upload": UPLOAD, "frag": FRAGMENT, "inbound": INBOUND,
-         "guess": GUESS, "fanout": FANOUT}
-LEAD_ALONE = LOGIN | UPLOAD | SCAN | DNSTUN | ICMPTUN | SELFSIGNED | BAD | BADFP | GUESS | FANOUT
-LEAD_PAIRS = (BEACON | RARE, THIN | RARE, OFFPORT | EXTERNAL)
-EVIDENCE = ("beacon", "rare", "rarefp", "thin", "scan", "upload", "dnstun", "icmptun", "guess", "fanout")
+         "guess": GUESS, "fanout": FANOUT, "drop": DROP, "certname": CERTNAME, "expired": EXPIRED,
+         "nxdomain": NXDOMAIN, "roast": ROAST, "long": LONG}
+LEAD_ALONE = LOGIN | UPLOAD | SCAN | DNSTUN | ICMPTUN | SELFSIGNED | BAD | BADFP | GUESS | FANOUT \
+    | DROP | NXDOMAIN | ROAST
+LEAD_PAIRS = (BEACON | RARE, THIN | RARE, OFFPORT | EXTERNAL, CERTNAME | EXTERNAL, EXPIRED | EXTERNAL)
+LEAD_APPS = tuple(map(APPS.index, ("bittorrent", "stratum", "socks", "irc", "vnc", "rdp", "telnet")))
+EVIDENCE = ("beacon", "rare", "rarefp", "thin", "scan", "upload", "dnstun", "icmptun", "guess", "fanout",
+            "drop", "certname", "expired", "nxdomain", "roast", "long", "login", "lead")
 KINDS = ("", "internal", "external", "special")
 TLS = {"1.0": 0x0301, "1.1": 0x0302, "1.2": 0x0303, "1.3": 0x0304, "ssl3": 0x0300}
 NUMERIC = {"bytes": "tot", "up": "bya", "down": "byb", "pkts": "pk", "dur": "dur", "period": "period",
@@ -60,6 +66,7 @@ STRAY_GAP = 86400.0
 STRAY_SPAN = 20
 THIN_SECONDS = 600.0
 THIN_RATE = 200.0
+LONG_SECONDS = 3600.0
 UPLOAD_BYTES = 1_000_000
 UPLOAD_RATIO = 4
 DNSTUN_NAMES = 20
@@ -68,6 +75,16 @@ DNSTUN_INFO = 24
 GUESS_MIN = 20
 GUESS_WINDOW = 300.0
 GUESS_PORTS = (21, 22, 23, 25, 110, 143, 389, 445, 587, 993, 995, 1433, 3306, 3389, 5432, 5900)
+SPRAY_SERVERS = 10
+SPRAY_SESSIONS = 3
+SPRAY_PORTS = tuple(port for port in GUESS_PORTS if port != 25)
+DENIED_MIN = 10
+DENIED_WINDOW = 300.0
+ROAST_SERVICES = 5
+ROAST_WINDOW = 600.0
+NXDOMAIN_NAMES = 50
+NXDOMAIN_WINDOW = 600.0
+READ_FOR_TYPE = 1 << 20
 FANOUT_HOSTS = 3
 FANOUT_FANIN = 2
 FANOUT_PORTS = (22, 23, 135, 139, 445, 3389, 5900, 5985, 5986)
@@ -95,13 +112,14 @@ def _number(text, units):
 
 _TOKEN = re.compile(r'\s*(\(|\)|(?:[^\s()"]+|"(?:[^"\\]|\\.)*")+)')
 KEYS = frozenset(("ip", "client", "server", "src", "dst", "port", "cport", "sport", "dport", "proto", "svc", "app",
-                  "name", "sni", "host", "domain", "cc", "tls", "t", "time", "flow", "stream", "fp", "is", "tun", "tid",
+                  "name", "sni", "host", "domain", "cc", "tls", "t", "time", "flow", "stream", "fp", "fpname", "is", "tun", "tid",
                   "vlan", "end", "shape", "sim")
                  + FINGERPRINTS + pattern.KINDS)
 MAX_TERMS = 4000
 MAP_STEP = 4096
 TIMELINE_STEP = 16384
 CLOSEST = 3
+LABEL_LENGTH = 120
 TYPED = 24
 OVERFLOW = "flow limit"
 UNREAD = "Link type "
@@ -228,6 +246,46 @@ def _pace(starts):
     return mid, sorted(abs(g - mid) for g in gaps)[int(0.8 * (len(gaps) - 1) + 0.5)] / mid
 
 
+def _windows(events, seconds):
+    """Sorted events (key, time, what, stream) -> for each of them as the last: (the first of the same key within the
+    seconds before it, its own place, how many different whats there are between)."""
+    seen = Counter()
+    first = 0
+    for last, (key, at, what, _) in enumerate(events):
+        seen[what] += 1
+        while events[first][0] != key or at - events[first][1] > seconds:
+            gone = events[first][2]
+            seen[gone] -= 1
+            if not seen[gone]:
+                del seen[gone]
+            first += 1
+        yield first, last, len(seen)
+
+
+def _crowded(events, least, seconds):
+    """The streams of every window of one key with at least so many different whats."""
+    events.sort()
+    out = set()
+    done = 0
+    for first, last, different in _windows(events, seconds):
+        if different >= least:
+            out.update(event[3] for event in events[max(first, done):last + 1])
+            done = last + 1
+    return out
+
+
+def _fullest(events, seconds, stream):
+    """-> (the most different whats in a window the stream is in, how long that window lasts)"""
+    events.sort()
+    best, latest = (0, 0.0), -1
+    for first, last, different in _windows(events, seconds):
+        if events[last][3] == stream:
+            latest = last
+        if latest >= first and different > best[0]:
+            best = different, events[last][1] - events[first][1]
+    return best
+
+
 def _carried(prefixes):
     """Bytes a name carries: the mean length of what differs between the prefixes, at the bits its characters hold."""
     backwards = [text[::-1] for text in prefixes]
@@ -333,6 +391,11 @@ class _Once(dict):
 def _where(column, test):
     """A whole number with a 1 in the byte of every item of a byte column that passes the test."""
     return int.from_bytes(column.translate(bytes(map(test, range(256)))), "little")
+
+
+def _having(column, bit):
+    """The same for the items of a byte column that have a bit."""
+    return _where(column, lambda v: v & bit > 0)
 
 
 def _picked(table, column):
@@ -556,7 +619,7 @@ def _tls_version(text):
 
 
 class Session:
-    def __init__(self, store, path, geo=None, blocklist=None, badfp=None, notes=(), tz="local"):
+    def __init__(self, store, path, geo=None, blocklist=None, badfp=None, notes=(), tz="local", known=None):
         self.store = s = store
         self.path = path
         self.tz = tz if tz in ZONES else "local"
@@ -581,7 +644,11 @@ class Session:
         self.dur = array("d", map(operator.sub, s.t1, s.t0))
         self.period = array("f", bytes(4 * n))
         self.badfp_labels = badfp or {}
-        self._name_streams(s.dns()[0])
+        self.known_labels = known or {}
+        self.fp_names = sorted({label for table in (self.badfp_labels, self.known_labels) for kinds in table.values()
+                                for label in kinds.values()})
+        resolved, self.queries = s.dns()
+        self._name_streams(resolved)
         self.host_name = _Asked(hosts, lambda h: self.labels[self.host_label[h]])
         self.flags = self._first_flags()
         self._lenses()
@@ -595,6 +662,7 @@ class Session:
         self._grouped = (None, None)
         self._convs = (None, None)
         self._hits = (None, [], False, "")
+        self._keys_known = ()
         self._shapes = None
         self._sims = None
         self._exact = {}
@@ -710,9 +778,9 @@ class Session:
                                for test in (lambda v: v & 4 > 0, lambda v: v & 8 > 0))
         between = to_client.translate(bytes(map(bool, range(256))))
         ip = self._ip = int.from_bytes(between, "little")
-        proto, mark = s.proto.tobytes(), s.mark.tobytes()
+        proto, mark, fact = s.proto.tobytes(), s.mark.tobytes(), s.fact.tobytes()
         tcp, udp, icmp6 = (_where(proto, p.__eq__) for p in (6, 17, 58))
-        to_special = _where(to_server, (3).__eq__)
+        to_special, to_outside = _where(to_server, (3).__eq__), _where(to_server, (2).__eq__)
         to_inside = ip & _where(to_server, (1).__eq__)
         noise = to_special & ~tcp | _where(proto, NOISE_IP_PROTOCOLS.__contains__)
         if udp:
@@ -721,19 +789,23 @@ class Session:
             BAD: ip & on_list,
             NOISE: ip & (noise | icmp6 & link_local) | ip ^ int.from_bytes(bytes([1]) * n, "little"),
             OFFPORT: self._name_services(between),
-            EXTERNAL: ip & _where(to_server, (2).__eq__),
+            EXTERNAL: ip & to_outside,
             INTERNAL: to_inside & _where(to_client, (1).__eq__),
             INBOUND: to_inside & _where(to_client, (2).__eq__),
             UNANSWERED: ip & tcp & _where(s.syn.tobytes(), lambda v: v & 1) & _where(s.fla.tobytes(), lambda v: not v & 0x10),
             DAMAGED: ip & _where(mark, lambda v: v & 1),
             LOGIN: ip & _where(mark, lambda v: v & 2 > 0),
             SELFSIGNED: ip & _where(mark, lambda v: v & 4 > 0),
+            DROP: ip & (_having(fact, detect.EXECUTABLE) | _having(fact, detect.MISFIT) & to_outside),
+            CERTNAME: ip & _having(fact, detect.CERTNAME),
+            EXPIRED: ip & _having(fact, detect.EXPIRED),
             FRAGMENT: ip & _where(mark, lambda v: v & 8 > 0),
             TUNNEL: ip & int.from_bytes(bytes(map(bool, s.tun)), "little"),
         }
-        listed = {i for i, text in enumerate(s.strings) if text and text in self.badfp_labels}
-        for name in FINGERPRINTS if listed else ():
+        found = _labelled(s.strings, self.badfp_labels)
+        for name in FINGERPRINTS if found else ():
             column = getattr(s, name)
+            listed = {i for i, text in found if _label(self.badfp_labels, name, text) is not None}
             if not listed.isdisjoint(column):
                 masks[BADFP] = masks.get(BADFP, 0) | int.from_bytes(bytes(map(listed.__contains__, column)), "little")
         flags = _flag_column(masks, n)
@@ -771,15 +843,17 @@ class Session:
     lens_core = 20000
 
     def _lenses(self):
-        """Flags that need the whole capture: the slow part of opening.  dnstun, which needs the names, is done here
-        first; the rest by the core when it is there and there are enough flows (core/src/lens.rs gives what
+        """Flags that need the whole capture: the slow part of opening.  dnstun and nxdomain, which need the names, are
+        done here first; the rest by the core when it is there and there are enough flows (core/src/lens.rs gives what
         _lenses_py gives).  Whatever goes wrong with the core, the pass is done here."""
         self._dnstun()
+        self._nxdomain()
         if self.n < self.lens_core or not self._lenses_core():
             self._lenses_py()
 
     def _lenses_core(self):
-        """thin, rare, beacon, rare fingerprint, scan, upload, guess, fanout, icmptun and lead by the core.  -> it did them"""
+        """thin, rare, long, beacon, rare fingerprint, scan, upload, guess, roast, fanout, icmptun and lead by the core.
+        -> it did them"""
         import shutil
         import subprocess
         import sys
@@ -789,13 +863,16 @@ class Session:
                      BEACON_SHARED=BEACON_SHARED, RARE_FANIN=RARE_FANIN, DNS=APPS.index("dns"), NTP=APPS.index("ntp"),
                      UPLOAD_BYTES=UPLOAD_BYTES, UPLOAD_RATIO=UPLOAD_RATIO, ICMPTUN_PACKETS=ICMPTUN_PACKETS,
                      ICMPTUN_SIZE=ICMPTUN_SIZE, ICMPTUN_BYTES=ICMPTUN_BYTES, GUESS_MIN=GUESS_MIN,
-                     FANOUT_HOSTS=FANOUT_HOSTS, FANOUT_FANIN=FANOUT_FANIN)
-        real = dict(BEACON_JITTER=BEACON_JITTER, THIN_SECONDS=THIN_SECONDS, THIN_RATE=THIN_RATE, GUESS_WINDOW=GUESS_WINDOW)
+                     FANOUT_HOSTS=FANOUT_HOSTS, FANOUT_FANIN=FANOUT_FANIN, SPRAY_SERVERS=SPRAY_SERVERS,
+                     SPRAY_SESSIONS=SPRAY_SESSIONS, DENIED_MIN=DENIED_MIN, ROAST_SERVICES=ROAST_SERVICES)
+        real = dict(BEACON_JITTER=BEACON_JITTER, THIN_SECONDS=THIN_SECONDS, THIN_RATE=THIN_RATE, GUESS_WINDOW=GUESS_WINDOW,
+                    LONG_SECONDS=LONG_SECONDS, DENIED_WINDOW=DENIED_WINDOW, ROAST_WINDOW=ROAST_WINDOW)
         bits = dict(NOISE=NOISE, RARE=RARE, BEACON=BEACON, RAREFP=RAREFP, THIN=THIN, SCAN=SCAN, UNANSWERED=UNANSWERED,
                     EXTERNAL=EXTERNAL, UPLOAD=UPLOAD, ICMPTUN=ICMPTUN, INTERNAL=INTERNAL, GUESS=GUESS, FANOUT=FANOUT,
-                    LEAD=LEAD, LEAD_ALONE=LEAD_ALONE)
+                    LEAD=LEAD, LEAD_ALONE=LEAD_ALONE, ROAST=ROAST, LONG=LONG, FACT_ROAST=detect.ROAST,
+                    FACT_DENIED=detect.DENIED)
         lists = dict(PORT_PROTOCOLS=sorted(PORT_PROTOCOLS), GUESS_PORTS=GUESS_PORTS, FANOUT_PORTS=FANOUT_PORTS,
-                     LEAD_PAIRS=LEAD_PAIRS)
+                     LEAD_PAIRS=LEAD_PAIRS, LEAD_APPS=LEAD_APPS, SPRAY_PORTS=SPRAY_PORTS)
         if not all(type(v) is int and 0 <= v < 1 << 62 for v in whole.values()) or BEACON_MIN < 2 or GUESS_MIN < 1 \
                 or not all(type(v) in (int, float) and abs(v) < 1 << 53 for v in real.values()):
             return False
@@ -870,6 +947,8 @@ class Session:
             lab = label[i]
             if fan_ip[B[i]] <= RARE_FANIN and (not lab or fan_name[lab] <= RARE_FANIN):
                 flags[i] |= RARE
+                if P[i] in PORT_PROTOCOLS and dur[i] >= LONG_SECONDS:
+                    flags[i] |= LONG
 
         t0, name, hosts = s.t0, self.label, len(s.ips)
         targets = hosts + len(self.labels)
@@ -957,6 +1036,18 @@ class Session:
                 if any(starts[k + GUESS_MIN - 1] - starts[k] <= GUESS_WINDOW for k in range(len(starts) - GUESS_MIN + 1)):
                     for i in ids:
                         flags[i] |= GUESS
+        spread = {}
+        for (a, _, p), ids in tries.items():
+            if p in SPRAY_PORTS and len(ids) <= SPRAY_SESSIONS:
+                spread.setdefault((a, p), []).append(ids)
+        for servers in spread.values():
+            if len(servers) >= SPRAY_SERVERS:
+                for i in chain.from_iterable(servers):
+                    flags[i] |= GUESS
+        for i in _crowded(self._refusals(ip), DENIED_MIN, DENIED_WINDOW):
+            flags[i] |= GUESS
+        for i in _crowded(self._tickets(ip), ROAST_SERVICES, ROAST_WINDOW):
+            flags[i] |= ROAST
 
         admin = [i for i in answered if BP[i] in FANOUT_PORTS and flags[i] & INTERNAL]
         fan_in = Counter(served[:2] for served in {(B[i], BP[i], A[i]) for i in admin})
@@ -977,7 +1068,7 @@ class Session:
 
         lead = _Once(_leads)
         for i in quiet:
-            if lead[flags[i]]:
+            if lead[flags[i]] or flags[i] & EXTERNAL and app[i] in LEAD_APPS:
                 flags[i] |= LEAD
 
     def _dnstun(self):
@@ -990,6 +1081,41 @@ class Session:
         for streams, names in lookups if tunnels else ():
             for i in compress(streams, map(tunnels.__contains__, names)):
                 flags[i] |= DNSTUN
+
+    def _refusals(self, streams):
+        """Those of the streams a login was refused in: ((client, server), time, stream, stream)"""
+        s = self.store
+        return [((s.a[i], s.b[i]), s.t0[i], i, i) for i in streams if s.fact[i] & detect.DENIED]
+
+    def _tickets(self, streams):
+        """Those of the streams that asked for a ticket with RC4 alone: (client, time, service, stream)"""
+        s, service = self.store, self.own_label
+        return [(s.a[i], s.t0[i], service[i], i) for i in streams if s.fact[i] & detect.ROAST and service[i]]
+
+    def _nxdomain(self):
+        """nxdomain: many different names one client asked for that do not exist, within a short while."""
+        for i in _crowded(self._failures(), NXDOMAIN_NAMES, NXDOMAIN_WINDOW):
+            self.flags[i] |= NXDOMAIN
+
+    def _failures(self, client=None):
+        """The names that failed, of one client or of all: (client, time, name, stream).  A stream that asked for
+        several is taken to have done so evenly while it lasted."""
+        s = self.store
+        failing = (_having(s.fact.tobytes(), detect.NXDOMAIN) & self._ip).to_bytes(self.n, "little")
+        asked = {i: [self.own_label[i]] for i in compress(range(self.n), failing) if client is None or s.a[i] == client}
+        for at in compress(range(len(self.ask_stream)), map(asked.__contains__, self.ask_stream)) if asked else ():
+            asked[self.ask_stream[at]].append(self.ask_label[at])
+        failed = _Once(self._name_failed)
+        return [(s.a[i], s.t0[i] + self.dur[i] * k / len(names), name, i) for i, names in asked.items()
+                for k, name in enumerate(names) if failed[name]]
+
+    def _name_failed(self, label):
+        """A name that does not exist and is not another one tried with a search domain behind it."""
+        name = self.labels[label]
+        if not self.queries.get(name, (0, 0))[1] or not detect.failed_name(name):
+            return False
+        parts = name.split(".")
+        return not any(".".join(parts[:k]) in self.queries for k in range(2, len(parts)))
 
     def _lookups(self):
         """-> (the DNS streams between addresses, the name of each), (those that asked for more, another name of each)"""
@@ -1017,7 +1143,33 @@ class Session:
         """Why stream i has its flags, a short line for each that can say: worked out for this stream when asked."""
         flags = self.flags[i]
         lines = ((name, getattr(self, "_why_" + name)(i)) for name in EVIDENCE if flags & FLAGS[name])
-        return ["%s: %s" % line for line in lines if line[1]]
+        return ["%s: %s" % line for line in lines if line[1]] + self._labels_of(i)
+
+    def _labels_of(self, i):
+        """What the lists say about the fingerprints of stream i, the bad ones first."""
+        s = self.store
+        bad, known = [], []
+        for kind in FINGERPRINTS:
+            text = s.strings[getattr(s, kind)[i]]
+            if not text:
+                continue
+            short = "%s %s" % (kind, text if len(text) < 10 else text[:8] + "…")
+            label = _label(self.badfp_labels, kind, text)
+            if label is not None:
+                bad.append(("badfp: %s %s" % (short, label)).rstrip())
+            label = _label(self.known_labels, kind, text)
+            if label:
+                known.append("%s: %s" % (short, label))
+        return bad + known
+
+    def _fp_named(self, value):
+        """The string ids of each kind of fingerprint whose label matches.  -> [(kind, ids)]"""
+        tables = (self.badfp_labels, self.known_labels)
+        names = set(map(self.fp_names.__getitem__, self._text_ids(self.fp_names, value)))
+        found = self._cached("labelled", lambda: _labelled(self.store.strings, *tables)) if names else ()
+        wanted = ((kind, frozenset(i for i, text in found if any(_label(table, kind, text) in names for table in tables)))
+                  for kind in FINGERPRINTS)
+        return [(kind, ids) for kind, ids in wanted if ids]
 
     def _mates(self, i, bit):
         """The streams of the same client that have the flag."""
@@ -1100,12 +1252,77 @@ class Session:
 
     def _why_guess(self, i):
         s = self.store
-        starts = sorted(s.t0[j] for j in self._mates(i, GUESS) if s.b[j] == s.b[i] and s.bp[j] == s.bp[i])
+        mates = self._mates(i, GUESS)
+        refused, lasted = _fullest(self._refusals(j for j in mates if s.b[j] == s.b[i]), DENIED_WINDOW, i)
+        if refused >= DENIED_MIN:
+            return "%s refused in %s" % (_many(refused, "login"), _lasting(lasted))
+        starts = sorted(s.t0[j] for j in mates if s.b[j] == s.b[i] and s.bp[j] == s.bp[i])
+        if len(starts) <= SPRAY_SESSIONS:
+            return self._why_spray(i, mates)
         text = "%s to %s" % (_many(len(starts), "session"), self.svcs[self.svc[i]] or "port %d" % s.bp[i])
         if starts[-1] - starts[0] <= GUESS_WINDOW or len(starts) < GUESS_MIN:
             return "%s in %s" % (text, _lasting(starts[-1] - starts[0]))
         least = min(starts[k + GUESS_MIN - 1] - starts[k] for k in range(len(starts) - GUESS_MIN + 1))
         return "%s, %d of them in %s" % (text, GUESS_MIN, _lasting(least))
+
+    def _why_spray(self, i, mates):
+        s = self.store
+        tries = Counter(s.b[j] for j in mates if s.bp[j] == s.bp[i])
+        few = [s.t0[j] for j in mates if s.bp[j] == s.bp[i] and tries[s.b[j]] <= SPRAY_SESSIONS]
+        servers = sum(1 for times in tries.values() if times <= SPRAY_SESSIONS)
+        return "%s tried on %s in %s" % (_many(servers, "server"), self.svcs[self.svc[i]] or "port %d" % s.bp[i],
+                                         _lasting(max(few) - min(few)))
+
+    def _why_drop(self, i):
+        s = self.store
+        program = s.fact[i] & detect.EXECUTABLE
+        if APPS[s.app[i]] in ("smb", "netbios"):
+            return "program written over SMB"
+        magic, kind = self._sent_as(i)
+        what = "program" if program else "MZ" if magic == b"MZ" else "archive" if magic else "other content"
+        if not kind:
+            kind = "text or media" if s.fact[i] & detect.MISFIT else ""
+        return "%s sent%s" % (what, " as " + kind if kind else "")
+
+    def _sent_as(self, i):
+        """-> (the first two bytes, the stated type) of the first answer of stream i that made it a drop"""
+        if self.reader is None:
+            return b"", ""
+        from . import extract
+        said = extract.read(self, self.reader, i, READ_FOR_TYPE).data[1]
+        for head in re.finditer(rb"HTTP/1\.[01] [2-5][0-9]{2}.*?\r?\n\r?\n", said, re.DOTALL):
+            kind, encoded, chunked = detect.body_kind(head.group().lower())
+            at = said.find(b"\n", head.end()) + 1 if chunked else head.end()
+            if detect.body_facts(said[at:at + 4096], kind, encoded):
+                stated = re.search(rb"(?i)\ncontent-type:[ \t]*([!-:<-~]+)", head.group())
+                return said[at:at + 2], stated.group(1).decode("ascii")[:TYPED] if stated else ""
+        return b"", ""
+
+    def _why_certname(self, i):
+        return "asked for %s, certificate for another" % self.labels[self.own_label[i]]
+
+    def _why_expired(self, i):
+        return "certificate outside its dates"
+
+    def _why_nxdomain(self, i):
+        names, lasted = _fullest(self._failures(self.store.a[i]), NXDOMAIN_WINDOW, i)
+        return "%s failed in %s" % (_many(names, "name"), _lasting(lasted))
+
+    def _why_roast(self, i):
+        services, lasted = _fullest(self._tickets(self._mates(i, ROAST)), ROAST_WINDOW, i)
+        return "%s asked with RC4 in %s" % (_many(services, "service"), _lasting(lasted))
+
+    def _why_long(self, i):
+        return "open %s, %s" % (_lasting(self.dur[i]), _many(self.pk[i], "packet"))
+
+    def _why_login(self, i):
+        flags = self.flags[i]
+        where = [text for flag, text in ((OFFPORT, "off its port"), (EXTERNAL, "to outside")) if flags & flag]
+        return ", ".join([self.svcs[self.svc[i]] or "port %d" % self.store.bp[i]] + where)
+
+    def _why_lead(self, i):
+        app = self.store.app[i]
+        return "%s to outside" % APP_NAMES[APPS[app]] if app in LEAD_APPS and self.flags[i] & EXTERNAL else ""
 
     def _why_fanout(self, i):
         s = self.store
@@ -1309,7 +1526,7 @@ class Session:
                 spec = pattern.parse(key, val)
             except pattern.PatternError as exc:
                 raise FilterError(str(exc))
-            return "(i in %s)" % const(self.searcher.hits(spec).flows)
+            return "(i in %s)" % const(self.searcher.flows(spec))
         if key == "shape":
             want = set()
             for v in val.split(","):
@@ -1388,6 +1605,9 @@ class Session:
         if key == "fp":
             c = const(self._text_ids(self.store.strings, val))
             return "(%s)" % " or ".join("%s[i] in %s" % (col, c) for col in FINGERPRINTS)
+        if key == "fpname":
+            parts = ["%s[i] in %s" % (kind, const(ids)) for kind, ids in self._fp_named(val)]
+            return "(%s)" % " or ".join(parts) if parts else "False"
         if key == "tls":
             return "(tlsv[i] in %s)" % const(frozenset(_tls_version(v) for v in val.split(",") if v))
         if key == "is":
@@ -1537,18 +1757,39 @@ class Session:
 
     def search_warning(self, q):
         """What went wrong on the way to the hits of the filter's search terms, "" when nothing did."""
-        return next(filter(None, (self.searcher.hits(spec).warning for spec in self.content_specs(q))), "")
+        return next(filter(None, (part(spec).warning for spec in self.content_specs(q)
+                                  for part in (self.searcher.hits, self.searcher.opened))), "")
 
-    def hits(self, q="", offset=0, limit=200):
+    def _renew(self):
+        """Forget the answers from before keys were added: a search term finds more now.  -> the keys of now"""
+        keys = self.searcher.keys()
+        if keys != self._keys_known:
+            with self._lock:
+                self._keys_known = keys
+                self._matches.clear()
+                self._memo.clear()
+                self._grouped = self._convs = (None, None)
+                self._hits = (None, [], False, "")
+        return keys
+
+    def hits(self, q="", offset=0, limit=200, decrypted=False):
         """Where the filter's search terms matched, within the matching flows:
-        [frame, offset, length, began in earlier packets, flow], by frame."""
-        key = _norm(q)
+        [frame, offset, length, began in earlier packets, flow], by frame.
+        ``decrypted``: also the hits in decrypted bytes, as whole rows (opened.listed); opened.hit_rows shows both."""
+        key = (_norm(q), decrypted)
+        self._renew()
         with self._lock:
             if self._hits[0] != key:
                 matched = self.match(q)
-                found = [self.searcher.hits(spec) for spec in self.content_specs(q)]
+                specs = self.content_specs(q)
+                found = [self.searcher.hits(spec) for spec in specs]
                 listed = [h.listed(matched) for h in found]
                 rows = listed[0] if len(listed) == 1 else sorted(set(chain.from_iterable(one[:] for one in listed)))
+                if decrypted:
+                    inside = [self.searcher.opened(spec) for spec in specs]
+                    upto = rows.upto if len(listed) == 1 else lambda frame: bisect_left(rows, (frame + 1,))
+                    rows = opened.Merged(rows, opened.listed(self, inside, matched), upto)
+                    found += inside
                 self._hits = (key, rows, any(h.cut for h in found), self.search_warning(q))
             _, rows, cut, warning = self._hits
         return {"total": len(rows), "rows": [list(r) for r in rows[offset:offset + limit]], "cut": cut, "warning": warning}
@@ -1606,6 +1847,7 @@ class Session:
             sort = "bytes"
         q = _norm(q)
         key = (q, sort, desc)
+        self._renew()
         with self._lock:
             return self._match(q, key, sort, desc)
 
@@ -1637,12 +1879,13 @@ class Session:
 
     def _cached(self, key, make):
         """What make gives, kept under the key.  Made outside the lock: a long one holds up nobody.  None is not kept."""
+        keys = self._renew()
         with self._lock:
             got = self._memo.get(key)
         if got is None:
             got = make()
             with self._lock:
-                if got is not None and key not in self._memo:
+                if got is not None and key not in self._memo and keys == self._keys_known:
                     if len(self._memo) > 24:
                         self._memo.pop(next(iter(self._memo)))
                     self._memo[key] = got
@@ -1720,6 +1963,7 @@ class Session:
         """Matching flows grouped by one column: [value, flows, bytes, packets, clients, first, last, note, country,
         servers].  By country a stream counts for each end that has one."""
         key = (_norm(q), by, sort, desc)
+        self._renew()
         with self._lock:
             if self._grouped[0] != key:
                 self._grouped = (key, self._groups(q, by, sort, desc))
@@ -1784,7 +2028,7 @@ class Session:
         elif by == "cc" and k:
             extra, cc = self.names.get(text, ""), text
         elif by in FINGERPRINTS:
-            extra = self.badfp_labels.get(text, "")
+            extra = _label(self.badfp_labels, by, text) or ""
         return [text, len(members), sum(map(self.tot.__getitem__, members)), sum(map(self.pk.__getitem__, members)),
                 len(set(map(s.a.__getitem__, members))), min(map(s.t0.__getitem__, members)),
                 max(map(s.t1.__getitem__, members)), extra, cc, len(set(map(s.b.__getitem__, members)))]
@@ -1793,6 +2037,7 @@ class Session:
         """Matching streams folded by who talks to whom on which port:
         [client, server, port, proto, name, streams, up, down, packets, first, last, client cc, server cc, filter]."""
         key = (_norm(q), sort, desc)
+        self._renew()
         with self._lock:
             if self._convs[0] != key:
                 self._convs = (key, self._conversations(q, sort, desc))
@@ -2025,17 +2270,38 @@ class Session:
         }
 
 
-def load_badfp(path):
-    """database/badfp.txt -> {fingerprint: label}"""
+def _label(table, kind, text):
+    """The label a list has for a fingerprint of this kind; None when it is not listed."""
+    kinds = table.get(text.lower(), {})
+    return kinds.get(kind, kinds.get(""))
+
+
+def _labelled(strings, *tables):
+    """The strings that are in one of the lists.  -> [(id, text)]"""
+    values = set().union(*tables)
+    return [(i, text) for i, text in enumerate(strings) if text and text.lower() in values] if values else []
+
+
+def _read_labels(path):
     out = {}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 part = line.split("#", 1)[0].split(None, 1)
                 if part:
-                    out[part[0].lower()] = part[1].strip() if len(part) > 1 else ""
+                    kind, _, value = part[0].lower().rpartition(":")
+                    out.setdefault(value, {})[kind] = part[1].strip()[:LABEL_LENGTH] if len(part) > 1 else ""
     except OSError:
         pass
+    return out
+
+
+def load_badfp(*paths):
+    """Lists of fingerprints, a later one wins -> {fingerprint: {its kind, or nothing for any: label}}"""
+    out = {}
+    for path in paths:
+        for value, kinds in _read_labels(path).items():
+            out[value] = kinds if "" in kinds else dict(out.get(value, {}), **kinds)
     return out
 
 
@@ -2054,4 +2320,6 @@ def open_session(store, path, tz="local"):
         from . import engine
         if engine.core_stale():
             notes.append("Rust core out of date, rebuild with --build")
-    return Session(store, path, geo, blocklist, load_badfp(os.path.join(enrich.DATABASE_DIR, "badfp.txt")), notes, tz)
+    bad, known = (load_badfp(os.path.join(enrich.DATABASE_DIR, name), os.path.join(enrich.config_dir(), name))
+                  for name in ("badfp.txt", "fp.txt"))
+    return Session(store, path, geo, blocklist, bad, notes, tz, known)

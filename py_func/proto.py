@@ -34,6 +34,7 @@ SERVICES = {
     20000: "DNP3", 27017: "MongoDB", 44818: "EtherNet/IP", 47808: "BACnet",
     51820: "WireGuard", 57621: "Spotify Connect",
     (17, 443): "QUIC", (17, 80): "QUIC", (6, 514): "rsh", (17, 3389): "RDP", (17, 1194): "OpenVPN",
+    (17, 1853): "GoTo media", (6, 8200): "GoTo", (6, 4070): "Spotify", (17, 6343): "sFlow",
 }
 SERVER_PORTS = frozenset(k for k in SERVICES if isinstance(k, int))
 
@@ -44,7 +45,8 @@ APPS = ("", "tls", "http", "ssh", "dns", "smtp", "ftp", "pop3", "imap", "telnet"
         "postgres", "mssql", "ldap", "kerberos", "dcerpc", "vnc", "redis", "mqtt", "irc", "rtsp", "sip", "socks",
         "bittorrent", "rsync", "git", "xmpp", "amqp", "mongodb", "x11", "sunrpc", "bgp", "tns", "pptp", "stratum",
         "netbios", "mdns", "llmnr", "nbns", "ntp", "dhcp", "snmp", "quic", "stun", "dtls", "wireguard", "openvpn",
-        "ike", "tftp", "syslog", "ssdp", "radius", "netflow")
+        "ike", "tftp", "syslog", "ssdp", "radius", "netflow",
+        "modbus", "dnp3", "s7comm", "iec104", "enip", "bacnet", "dhcpv6", "sflow", "rtmp", "pjl", "ftp-data", "rtp")
 APP_NAMES = {
     "tls": "TLS", "http": "HTTP", "ssh": "SSH", "dns": "DNS", "smtp": "SMTP", "ftp": "FTP", "pop3": "POP3",
     "imap": "IMAP", "telnet": "Telnet", "smb": "SMB", "rdp": "RDP", "mysql": "MySQL", "postgres": "PostgreSQL",
@@ -55,7 +57,9 @@ APP_NAMES = {
     "netbios": "NetBIOS session", "mdns": "mDNS", "llmnr": "LLMNR", "nbns": "NetBIOS name", "ntp": "NTP",
     "dhcp": "DHCP", "snmp": "SNMP", "quic": "QUIC", "stun": "STUN", "dtls": "DTLS", "wireguard": "WireGuard",
     "openvpn": "OpenVPN", "ike": "IKE", "tftp": "TFTP", "syslog": "Syslog", "ssdp": "SSDP", "radius": "RADIUS",
-    "netflow": "NetFlow",
+    "netflow": "NetFlow", "modbus": "Modbus", "dnp3": "DNP3", "s7comm": "S7comm", "iec104": "IEC 104",
+    "enip": "EtherNet/IP", "bacnet": "BACnet", "dhcpv6": "DHCPv6", "sflow": "sFlow", "rtmp": "RTMP", "pjl": "PJL",
+    "ftp-data": "FTP data", "rtp": "RTP",
 }
 HOME = {name: frozenset(ports) for name, ports in {
     "tls": (443, 465, 563, 636, 853, 989, 990, 992, 993, 995, 2376, 3269, 5061, 5223, 5228, 5671, 5986, 6443, 6697,
@@ -69,8 +73,10 @@ HOME = {name: frozenset(ports) for name, ports in {
     "amqp": (5672,), "mongodb": (27017, 27018, 27019), "x11": tuple(range(6000, 6010)), "bgp": (179,),
     "tns": (1521,), "pptp": (1723,), "netbios": (139,), "mdns": (5353,), "llmnr": (5355,), "nbns": (137,),
     "ntp": (123,), "dhcp": (67, 68), "snmp": (161, 162), "quic": (443, 8443), "stun": (3478, 5349, 19302),
-    "wireguard": (51820,), "openvpn": (1194,), "ike": (500, 4500), "tftp": (69,), "syslog": (514,),
-    "ssdp": (1900,), "radius": (1645, 1646, 1812, 1813),
+    "wireguard": (51820,), "openvpn": (1194,), "ike": (500, 4500), "syslog": (514,),
+    "ssdp": (1900,), "radius": (1645, 1646, 1812, 1813), "modbus": (502,), "dnp3": (20000,), "s7comm": (102,),
+    "iec104": (2404,), "enip": (44818,), "bacnet": tuple(range(47808, 47818)), "dhcpv6": (546, 547), "sflow": (6343,),
+    "rtmp": (1935,), "pjl": (9100,),
 }.items()}
 
 ETHERTYPES = {

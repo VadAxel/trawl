@@ -8,8 +8,8 @@
 
 use crate::hash::md5_key;
 use crate::rx;
-use crate::{dissect, rd16, rd32, FxMap, Hit, Part};
-use std::collections::VecDeque;
+use crate::{dissect, frag_key, rd16, rd32, Fk, FxMap, Hit, Ip, Part as Layer};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -20,9 +20,17 @@ const MAX_FRAME: usize = 1 << 18;
 pub const MAX_HITS: usize = 2_000_000;
 const MAX_PATTERN: usize = 256;
 const SEAMS: usize = 1 << 18;
+const RX_REACH: usize = 1024;
+const HOLD: usize = 32;
+const HOLD_BYTES: usize = 1 << 18;
+const HELD_BYTES: usize = 1 << 26;
+const FAR: i64 = 1 << 24;
+const DATAGRAMS: usize = 1024;
+const DATAGRAM_BYTES: usize = 1 << 24;
+const FRAGMENTS: usize = 512;
 const DISTINCT: usize = 1 << 20;
 const KINDS: [&str; 5] = ["payload", "prefix", "head", "string", "shape"];
-const DIGEST_VERSION: u32 = 2;
+const DIGEST_VERSION: u32 = 3;
 const SIMS: usize = 1 << 17;
 const SIM_WINDOW: usize = 128;
 const SIM_BINS: usize = 32;
@@ -479,28 +487,26 @@ fn tick(done: u64, total: u64, hits: Option<usize>) {
     let _ = lock.flush();
 }
 
-/// TCP or UDP payload of a frame: (first byte, end, it is TCP, direction as the scan orders it).
-fn payload(data: &[u8], d: &Desc, parts: &mut Vec<Part>, udp: bool) -> Option<(usize, usize, bool, u8)> {
-    let Hit::Ip(h) = dissect(data, 0, data.len(), d.lt, (data.len() as u64) < d.wire, parts) else { return None };
+/// TCP or UDP payload of a packet: (first byte, end, direction as the scan orders it).
+fn payload(data: &[u8], h: &Ip) -> Option<(usize, usize, u8)> {
     let pay = if h.tcp {
         let pay = h.l4 + (((data[h.l4 + 12] >> 4) as usize) << 2);
         if pay < h.l4 + 20 || pay >= h.pend {
             return None;
         }
         pay
-    } else if udp && h.proto == 17 && h.ports && h.pend > h.l4 + 8 {
+    } else if h.proto == 17 && h.ports && h.pend > h.l4 + 8 {
         h.l4 + 8
     } else {
         return None;
     };
-    Some((pay, h.pend, h.tcp, if (h.src, h.sport) <= (h.dst, h.dport) { 0 } else { 1 }))
+    Some((pay, h.pend, direction(h)))
 }
 
 struct Pattern {
     pat: Vec<u8>,
     mask: Vec<u8>,
     anchor: usize,
-    inner: [bool; 256],
 }
 
 impl Pattern {
@@ -559,11 +565,7 @@ fn read_patterns(path: &str) -> io::Result<Wanted> {
             (mask[i].count_ones() as i32) * 256 - common
         };
         let anchor = (0..len).max_by_key(|&i| (weight(i), std::cmp::Reverse(i))).unwrap_or(0);
-        let mut inner = [false; 256];
-        for (v, fits) in inner.iter_mut().enumerate() {
-            *fits = (1..len).any(|q| v as u8 & mask[q] == pat[q]);
-        }
-        out.masked.push((index, Pattern { pat, mask, anchor, inner }));
+        out.masked.push((index, Pattern { pat, mask, anchor }));
     }
     if p != raw.len() {
         return Err(short());
@@ -617,13 +619,791 @@ fn matches(data: &[u8], p: &Pattern, mut found: impl FnMut(usize)) {
     }
 }
 
+/// A fragment or a TCP payload: `data` lies at `off` in `frame`, after the byte `before`.  `cands`: where a
+/// match that goes on in the next payload may start (which pattern, where).  `mark`: where TCP's payload starts.
+#[derive(Clone, Copy)]
+struct Piece<'a> {
+    frame: u32,
+    flow: u32,
+    off: u32,
+    data: &'a [u8],
+    before: u8,
+    mark: u32,
+    cands: &'a [(u32, u32)],
+}
+
+/// A piece that outlives the window it was read in.
+struct Kept {
+    frame: u32,
+    flow: u32,
+    off: u32,
+    data: Vec<u8>,
+    before: u8,
+    mark: u32,
+    cands: Vec<(u32, u32)>,
+}
+
+impl Kept {
+    fn of(p: &Piece) -> Kept {
+        Kept {
+            frame: p.frame,
+            flow: p.flow,
+            off: p.off,
+            data: p.data.to_vec(),
+            before: p.before,
+            mark: p.mark,
+            cands: p.cands.to_vec(),
+        }
+    }
+    fn piece(&self) -> Piece<'_> {
+        Piece {
+            frame: self.frame,
+            flow: self.flow,
+            off: self.off,
+            data: &self.data,
+            before: self.before,
+            mark: self.mark,
+            cands: &self.cands,
+        }
+    }
+}
+
+/// Part of a piece: the bytes from the first number up to the second.
+type Part<'a> = (Piece<'a>, usize, usize);
+
+/// Where bytes of a tail lie: frame, its flow, offset, how many.
+type Place = (u32, u32, u32, u32);
+
+/// The end of a stretch of bytes without a gap, from the first place on where a match may have begun.
+#[derive(Default)]
+struct Run {
+    last: Option<u8>,
+    before: u8,
+    tail: Vec<u8>,
+    places: Vec<Place>,
+    cands: Vec<(u32, u32)>,
+}
+
+impl Run {
+    fn clear(&mut self) {
+        self.last = None;
+        self.forget();
+    }
+    fn forget(&mut self) {
+        self.tail.clear();
+        self.places.clear();
+        self.cands.clear();
+    }
+}
+
+struct Held {
+    seq: u32,
+    wire: usize,
+    torn: bool,
+    bytes: usize,
+    parts: Vec<(Kept, usize, usize)>,
+}
+
+/// One direction of a TCP flow: `next` is the sequence number it goes on at, None until that is known.
+#[derive(Default)]
+struct Side {
+    next: Option<u32>,
+    run: Run,
+    held: Vec<Held>,
+    bytes: usize,
+}
+
+struct Segment<'a> {
+    seq: u32,
+    wire: usize,
+    torn: bool,
+    parts: &'a [Part<'a>],
+}
+
+/// How far sequence number `a` is after `b`, negative when before.
+fn ahead(a: u32, b: u32) -> i64 {
+    a.wrapping_sub(b) as i32 as i64
+}
+
+/// What runs over the borders of packets: `found` (each with its flow), and `covered` (frame, index, from, to),
+/// where shorter matches of an expression say nothing new.
+struct Seams<'a> {
+    pats: &'a Wanted,
+    machine: rx::Machine,
+    joined: Vec<u8>,
+    inside: Vec<(u32, u32)>,
+    found: Vec<([u32; 3], u32)>,
+    covered: Vec<[u32; 4]>,
+    failed: bool,
+}
+
+impl Seams<'_> {
+    /// Go on with the bytes [start, end) of a piece, the first `over` of which were there already.
+    fn extend(&mut self, run: &mut Run, piece: &Piece, start: usize, over: usize, end: usize) {
+        let at = start + over;
+        if at >= end {
+            return;
+        }
+        let data = &piece.data[at..end];
+        self.inside.clear();
+        if !run.cands.is_empty() {
+            self.across(run, piece, at, data, over);
+        }
+        if run.cands.is_empty() {
+            run.forget();
+        }
+        let had = run.tail.len();
+        let before = if at > 0 { piece.data[at - 1] } else { piece.before };
+        if !piece.cands.is_empty() {
+            let other = at > 0 && at as u32 != piece.mark && run.last.map_or(false, |last| last != before);
+            let literals = self.pats.masked.len() as u32;
+            for &(which, pos) in piece.cands {
+                let pos = pos as usize;
+                if pos < at || pos >= end || (other && pos == at && which >= literals) {
+                    continue;
+                }
+                let new = pos - at;
+                if self.inside.iter().any(|&(w, to)| w == which && new < to as usize) {
+                    continue;
+                }
+                run.cands.push((which, (new + had) as u32));
+            }
+        }
+        let last = run.last.replace(data[data.len() - 1]);
+        if run.cands.is_empty() {
+            run.forget();
+            return;
+        }
+        let mut skip = 0;
+        if had == 0 {
+            skip = run.cands.iter().map(|c| c.1 as usize).min().unwrap_or(0);
+            run.before = if skip > 0 { data[skip - 1] } else { last.unwrap_or(before) };
+            run.cands.iter_mut().for_each(|c| c.1 -= skip as u32);
+        }
+        run.tail.extend_from_slice(&data[skip..]);
+        run.places.push((piece.frame, piece.flow, piece.off + (at + skip) as u32, (data.len() - skip) as u32));
+        self.shorten(run);
+    }
+
+    /// Drop what lies before the first place a match may start at.
+    fn shorten(&self, run: &mut Run) {
+        let literals = self.pats.masked.len() as u32;
+        let far = run.tail.len().saturating_sub(RX_REACH) as u32;
+        run.cands.retain(|&(which, pos)| which < literals || pos >= far);
+        let Some(first) = run.cands.iter().map(|c| c.1).min() else {
+            run.forget();
+            return;
+        };
+        if first == 0 {
+            return;
+        }
+        run.before = run.tail[first as usize - 1];
+        run.tail.drain(..first as usize);
+        run.cands.iter_mut().for_each(|c| c.1 -= first);
+        let mut drop = first;
+        let gone = run.places.iter().take_while(|p| {
+            let whole = drop >= p.3;
+            if whole {
+                drop -= p.3;
+            }
+            whole
+        });
+        let gone = gone.count();
+        run.places.drain(..gone);
+        run.places[0].2 += drop;
+        run.places[0].3 -= drop;
+    }
+
+    fn across(&mut self, run: &mut Run, piece: &Piece, at: usize, data: &[u8], over: usize) {
+        let pats = self.pats;
+        let literals = pats.masked.len();
+        let had = run.tail.len();
+        run.cands.sort_unstable();
+        self.joined.clear();
+        self.joined.push(run.before);
+        self.joined.extend_from_slice(&run.tail);
+        self.joined.extend_from_slice(&data[..data.len().min(MAX_PATTERN)]);
+        let mut cands = std::mem::take(&mut run.cands);
+        let mut done: Option<(u32, usize, usize)> = None;
+        let mut ready = None;
+        let mut barren = (0, 0, false);
+        cands.retain(|&(which, pos)| {
+            let start = pos as usize;
+            let known = done.filter(|d| d.0 == which);
+            if (which as usize) < literals {
+                let (idx, p) = &pats.masked[which as usize];
+                let size = p.pat.len();
+                if start + over >= had {
+                    return true;
+                }
+                if start + size <= had {
+                    return false;
+                }
+                let have = &self.joined[start + 1..];
+                if have.len() < size {
+                    return p.at(have);
+                }
+                if known.is_none() && p.at(&have[..size]) {
+                    report(&run.places, *idx, start, &mut self.found);
+                    done = Some((which, start, 0));
+                }
+                return false;
+            }
+            if let Some((_, from, to)) = known {
+                return start == from || start >= to;
+            }
+            if start + over >= had {
+                return true;
+            }
+            let (idx, program) = &pats.programs[which as usize - literals];
+            if ready.replace(which) != Some(which) {
+                program.ready(&mut self.machine);
+            } else if barren.0 == which && start < barren.1 {
+                return barren.2;
+            }
+            let mut got = program.at(&self.joined, start + 1, &mut self.machine);
+            let short = had + 1 + data.len() - self.joined.len();
+            if short > 0 && matches!(got, Ok((_, true))) {
+                self.joined.extend_from_slice(&data[data.len() - short..]);
+                got = program.at(&self.joined, start + 1, &mut self.machine);
+            }
+            let Ok((end, open)) = got else {
+                self.failed = true;
+                return false;
+            };
+            if end.is_none() {
+                barren = (which, program.barren(&self.joined, start + 1), open);
+            }
+            if let Some(end) = end.map(|e| e - 1).filter(|&e| e > had) {
+                let (frame, off, left) = report(&run.places, *idx, start, &mut self.found);
+                self.covered.push([frame, *idx, off, off + left]);
+                let from = piece.off + at as u32;
+                self.covered.push([piece.frame, *idx, from, from + (end - had) as u32]);
+                self.inside.push((which, (end - had) as u32));
+                done = Some((which, start, end));
+            }
+            open
+        });
+        run.cands = cands;
+    }
+}
+
+/// Note a match that starts at `pos` of the tail and goes on after it -> (frame, offset, what the frame has of it).
+fn report(places: &[Place], idx: u32, pos: usize, found: &mut Vec<([u32; 3], u32)>) -> (u32, u32, u32) {
+    let mut pos = pos as u32;
+    let mut k = 0;
+    while pos >= places[k].3 {
+        pos -= places[k].3;
+        k += 1;
+    }
+    let (frame, flow, off, size) = places[k];
+    let left = size - pos;
+    found.push(([frame, off + pos, (idx << 16) | 0x8000 | left.min(0x7FFF)], flow));
+    (frame, off + pos, left)
+}
+
+/// The directions of TCP flows, and the segments that wait for the ones before them.
+struct Streams<'a> {
+    seams: Seams<'a>,
+    slots: Vec<u32>,
+    sides: Vec<Side>,
+    waiting: VecDeque<u32>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl<'a> Streams<'a> {
+    fn new(pats: &'a Wanted, flows: usize) -> Streams<'a> {
+        Streams {
+            seams: Seams {
+                pats,
+                machine: rx::Machine::default(),
+                joined: Vec::new(),
+                inside: Vec::new(),
+                found: Vec::new(),
+                covered: Vec::new(),
+                failed: false,
+            },
+            slots: vec![0; 2 * flows],
+            sides: Vec::new(),
+            waiting: VecDeque::new(),
+            bytes: 0,
+            limit: if pats.programs.is_empty() { SEAMS } else { SEAMS >> 2 },
+        }
+    }
+
+    fn side(&mut self, flow: u32, dir: u8) -> usize {
+        let key = 2 * flow as usize + dir as usize;
+        if key >= self.slots.len() {
+            self.slots.resize(key + 2, 0);
+        }
+        if self.slots[key] == 0 {
+            if self.sides.len() >= self.limit {
+                self.finish();
+            }
+            self.sides.push(Side::default());
+            self.slots[key] = self.sides.len() as u32;
+        }
+        self.slots[key] as usize - 1
+    }
+
+    /// A SYN says where this direction starts.
+    fn opened(&mut self, flow: u32, dir: u8, seq: u32) {
+        let k = self.side(flow, dir);
+        match self.sides[k].next {
+            None => {
+                if self.sides[k].held.first().map_or(true, |h| (0..=FAR).contains(&ahead(h.seq, seq))) {
+                    self.sides[k].next = Some(seq);
+                    self.drain(k);
+                }
+            }
+            Some(next) if ahead(seq, next).abs() > FAR => {
+                self.flush(k);
+                self.sides[k].run.clear();
+                self.sides[k].next = Some(seq);
+            }
+            _ => {}
+        }
+    }
+
+    fn segment(&mut self, flow: u32, dir: u8, seg: &Segment) {
+        let k = self.side(flow, dir);
+        if self.sides[k].next.is_none() {
+            let Some(first) = self.sides[k].held.first() else {
+                self.hold(k, 0, seg);
+                self.waiting.push_back(k as u32);
+                self.relieve(k);
+                return;
+            };
+            let (from, wire) = (first.seq, first.wire);
+            let by = ahead(seg.seq, from);
+            if by == 0 && seg.wire <= wire {
+                return;
+            }
+            self.sides[k].next = Some(if (-FAR..0).contains(&by) { seg.seq } else { from });
+            self.drain(k);
+        }
+        let next = self.sides[k].next.unwrap_or(seg.seq);
+        let mut by = ahead(seg.seq, next);
+        if by.abs() > FAR {
+            self.flush(k);
+            self.sides[k].run.clear();
+            self.sides[k].next = Some(seg.seq);
+            by = 0;
+        }
+        if by <= 0 {
+            take(&mut self.seams, &mut self.sides[k], seg, -by as usize);
+            if !self.sides[k].held.is_empty() {
+                self.drain(k);
+            }
+            return;
+        }
+        let held = &self.sides[k].held;
+        if held.iter().any(|h| h.seq == seg.seq && h.wire >= seg.wire) {
+            return;
+        }
+        let at = held.iter().rposition(|h| ahead(h.seq, next) <= by).map_or(0, |i| i + 1);
+        self.hold(k, at, seg);
+        while self.sides[k].held.len() > HOLD || self.sides[k].bytes > HOLD_BYTES {
+            self.skip(k);
+        }
+        self.relieve(k);
+    }
+
+    /// The plain case, done without a look at the bytes: the next segment, and no match that may have begun.
+    #[inline]
+    fn goes_on(&mut self, flow: u32, s: &Seg, cands: &[(u32, u32)]) -> bool {
+        if s.syn || s.lost != 0 || !cands.is_empty() {
+            return false;
+        }
+        let Some(k) = self.slots.get(2 * flow as usize + s.dir as usize).and_then(|k| k.checked_sub(1)) else {
+            return false;
+        };
+        let side = &mut self.sides[k as usize];
+        if side.next != Some(s.seq) || !side.run.cands.is_empty() || !side.held.is_empty() {
+            return false;
+        }
+        side.next = Some(s.seq.wrapping_add(s.pend - s.pay));
+        side.run.last = Some(s.last);
+        true
+    }
+
+    fn packet(&mut self, piece: &Piece, s: &Seg) {
+        if s.syn {
+            self.opened(piece.flow, s.dir, s.seq);
+        }
+        let size = piece.data.len();
+        if size > 0 {
+            let seg =
+                Segment { seq: s.seq, wire: size + s.lost as usize, torn: s.lost > 0, parts: &[(*piece, 0, size)] };
+            self.segment(piece.flow, s.dir, &seg);
+        }
+    }
+
+    fn hold(&mut self, k: usize, at: usize, seg: &Segment) {
+        let bytes = seg.parts.iter().map(|p| p.0.data.len()).sum();
+        let parts = seg.parts.iter().map(|(p, from, to)| (Kept::of(p), *from, *to)).collect();
+        self.sides[k].held.insert(at, Held { seq: seg.seq, wire: seg.wire, torn: seg.torn, bytes, parts });
+        self.sides[k].bytes += bytes;
+        self.bytes += bytes;
+    }
+
+    fn drain(&mut self, k: usize) {
+        let side = &mut self.sides[k];
+        while let (Some(first), Some(next)) = (side.held.first(), side.next) {
+            let by = ahead(first.seq, next);
+            if by > 0 {
+                return;
+            }
+            let held = side.held.remove(0);
+            side.bytes -= held.bytes;
+            self.bytes -= held.bytes;
+            let parts: Vec<Part> = held.parts.iter().map(|(p, from, to)| (p.piece(), *from, *to)).collect();
+            let seg = Segment { seq: held.seq, wire: held.wire, torn: held.torn, parts: &parts };
+            take(&mut self.seams, side, &seg, -by as usize);
+        }
+    }
+
+    /// What is missing does not come any more: go on at the first held segment.
+    fn skip(&mut self, k: usize) {
+        self.sides[k].run.clear();
+        self.sides[k].next = self.sides[k].held.first().map(|h| h.seq);
+        self.drain(k);
+    }
+
+    fn flush(&mut self, k: usize) {
+        while !self.sides[k].held.is_empty() {
+            self.skip(k);
+        }
+    }
+
+    fn relieve(&mut self, k: usize) {
+        while self.bytes > HELD_BYTES {
+            let Some(other) = self.waiting.pop_front() else { break };
+            if self.sides[other as usize].next.is_none() {
+                self.skip(other as usize);
+            }
+        }
+        if self.bytes > HELD_BYTES {
+            self.flush(k);
+        }
+    }
+
+    fn finish(&mut self) {
+        (0..self.sides.len()).for_each(|k| self.flush(k));
+        self.sides.clear();
+        self.waiting.clear();
+        self.slots.fill(0);
+    }
+
+    /// Fragments that are next to each other are one stretch; a whole datagram may be a TCP segment.
+    fn datagram(&mut self, gram: &Datagram, whole: bool) {
+        let (mut run, mut pos) = (Run::default(), 0);
+        for (start, kept) in &gram.pieces {
+            if *start > pos {
+                run.clear();
+                pos = *start;
+            }
+            let over = pos - start;
+            if over < kept.data.len() {
+                self.seams.extend(&mut run, &kept.piece(), 0, over, kept.data.len());
+                pos = start + kept.data.len();
+            }
+        }
+        if !whole {
+            return;
+        }
+        let (packet, parts) = gram.packet();
+        let Hit::Ip(h) = dissect(&packet, 0, packet.len(), gram.lt, true, &mut Vec::new()) else { return };
+        if !h.tcp || h.frag {
+            return;
+        }
+        let Some((pay, pend, seq, syn)) = tcp_payload(&packet, &h) else { return };
+        let head = gram.head.as_ref().map_or(0, Vec::len);
+        if pay < head {
+            return;
+        }
+        let (flow, dir) = (gram.pieces[parts[0].1].1.flow, direction(&h));
+        if syn {
+            self.opened(flow, dir, seq);
+        }
+        if pay == pend {
+            return;
+        }
+        let mut cut: Vec<Part> = Vec::new();
+        for (pos, k, over) in parts {
+            let piece = gram.pieces[k].1.piece();
+            let from = (over + pay - head).saturating_sub(pos).max(over);
+            let to = (over + pend - head).saturating_sub(pos).min(piece.data.len());
+            if from < to {
+                cut.push((piece, from, to));
+            }
+        }
+        self.segment(flow, dir, &Segment { seq, wire: pend - pay, torn: pend < packet.len(), parts: &cut });
+    }
+}
+
+/// The segment goes on the stream; its first `over` bytes were there.
+fn take(seams: &mut Seams, side: &mut Side, seg: &Segment, mut over: usize) {
+    if over >= seg.wire {
+        return;
+    }
+    for (piece, from, to) in seg.parts {
+        if over >= to - from {
+            over -= to - from;
+            continue;
+        }
+        seams.extend(&mut side.run, piece, *from, over, *to);
+        over = 0;
+    }
+    side.next = Some(seg.seq.wrapping_add(seg.wire as u32));
+    if seg.torn {
+        side.run.clear();
+    }
+}
+
+fn direction(h: &Ip) -> u8 {
+    ((h.src, h.sport) > (h.dst, h.dport)) as u8
+}
+
+/// First byte, end and sequence number of a TCP payload, and whether it opens the connection; None: nothing to it.
+fn tcp_payload(data: &[u8], h: &Ip) -> Option<(usize, usize, u32, bool)> {
+    let pay = h.l4 + (((data[h.l4 + 12] >> 4) as usize) << 2);
+    let syn = data[h.l4 + 13] & 2 != 0;
+    if pay < h.l4 + 20 || pay > h.pend || (pay == h.pend && !syn) {
+        return None;
+    }
+    Some((pay, h.pend, rd32(data, h.l4 + 4, false).wrapping_add(syn as u32), syn))
+}
+
+/// Where a fragment lies in its packet: the header fields to clear, the payload, its place in the datagram.
+#[derive(Clone, Copy)]
+struct Fragment {
+    clear: [usize; 2],
+    start: usize,
+    end: usize,
+    at: usize,
+    more: bool,
+    beyond: usize,
+}
+
+/// The fragment that `key` (its first byte is the IP version) names in a packet.
+fn fragment(data: &[u8], key: &Fk) -> Option<Fragment> {
+    let v4 = key[0] == 4;
+    let (addresses, before) = if v4 { (&key[1..9], 12) } else { (&key[1..33], 8) };
+    let mut from = 0;
+    while let Some(at) = data[from..].windows(addresses.len()).position(|w| w == addresses) {
+        let at = from + at;
+        if let Some(p) = at.checked_sub(before) {
+            let got = if v4 { fragment_v4(data, p, key) } else { fragment_v6(data, p, key) };
+            if got.is_some() {
+                return got.filter(|f| f.start < f.end);
+            }
+        }
+        from = at + 1;
+    }
+    None
+}
+
+fn fragment_v4(data: &[u8], p: usize, key: &Fk) -> Option<Fragment> {
+    if data[p] >> 4 != 4 || data[p] & 15 < 5 || data[p + 9] != key[9] || data[p + 4..p + 6] != key[10..12] {
+        return None;
+    }
+    let place = rd16(data, p + 6, false) as usize;
+    if place & 0x3FFF == 0 {
+        return None;
+    }
+    let ihl = ((data[p] & 15) as usize) << 2;
+    let total = rd16(data, p + 2, false) as usize;
+    let wire_end = if total >= ihl { p + total } else { data.len() };
+    let end = wire_end.min(data.len());
+    Some(Fragment {
+        clear: [p + 2, p + 6],
+        start: p + ihl,
+        end,
+        at: (place & 0x1FFF) << 3,
+        more: place & 0x2000 != 0,
+        beyond: wire_end - end,
+    })
+}
+
+fn fragment_v6(data: &[u8], p: usize, key: &Fk) -> Option<Fragment> {
+    if data[p] >> 4 != 6 {
+        return None;
+    }
+    let length = rd16(data, p + 4, false) as usize;
+    let wire_end = if length > 0 { p + 40 + length } else { data.len() };
+    let end = wire_end.min(data.len());
+    let (mut proto, mut q) = (data[p + 6], p + 40);
+    for _ in 0..12 {
+        if data.len() < q + 8 {
+            return None;
+        }
+        let step = match proto {
+            44 => {
+                let place = rd16(data, q + 2, false) as usize;
+                if place & 0xFFF9 != 0 && data[q] == key[33] && data[q + 4..q + 8] == key[34..38] {
+                    return Some(Fragment {
+                        clear: [p + 4, q + 2],
+                        start: q + 8,
+                        end,
+                        at: place & 0xFFF8,
+                        more: place & 1 != 0,
+                        beyond: wire_end - end,
+                    });
+                }
+                8
+            }
+            0 | 43 | 60 | 135 | 139 | 140 => (data[q + 1] as usize + 1) << 3,
+            51 => (data[q + 1] as usize + 2) << 2,
+            _ => return None,
+        };
+        proto = data[q];
+        q += step;
+    }
+    None
+}
+
+#[derive(Default)]
+struct Datagram {
+    lt: u32,
+    head: Option<Vec<u8>>,
+    pieces: Vec<(usize, Kept)>,
+    total: Option<usize>,
+    bytes: usize,
+}
+
+impl Datagram {
+    fn is_whole(&self) -> bool {
+        let Some(total) = self.total else { return false };
+        if self.head.is_none() || self.bytes < total {
+            return false;
+        }
+        let mut pos = 0;
+        for (start, kept) in &self.pieces {
+            if *start > pos {
+                break;
+            }
+            pos = pos.max(start + kept.data.len());
+        }
+        pos >= total
+    }
+
+    /// The datagram as one packet, as far as it goes without a gap -> (bytes, [(place, piece, bytes there already)])
+    fn packet(&self) -> (Vec<u8>, Vec<(usize, usize, usize)>) {
+        let (mut out, mut parts, mut pos) = (self.head.clone().unwrap_or_default(), Vec::new(), 0);
+        for (k, (start, kept)) in self.pieces.iter().enumerate() {
+            if *start > pos {
+                break;
+            }
+            let over = pos - start;
+            if over < kept.data.len() {
+                parts.push((pos, k, over));
+                out.extend_from_slice(&kept.data[over..]);
+                pos = start + kept.data.len();
+            }
+        }
+        (out, parts)
+    }
+}
+
+/// IP datagrams whose fragments are being gathered, by age.
+#[derive(Default)]
+struct Datagrams {
+    ages: FxMap<Fk, u64>,
+    open: BTreeMap<u64, (Fk, Datagram)>,
+    age: u64,
+    bytes: usize,
+}
+
+impl Datagrams {
+    /// The datagrams that nothing more is waited for go to `done`, with whether all of it is there.
+    fn add(
+        &mut self,
+        key: &Fk,
+        lt: u32,
+        packet: &[u8],
+        frag: &Fragment,
+        piece: &Piece,
+        done: &mut Vec<(Datagram, bool)>,
+    ) {
+        let age = *self.ages.entry(*key).or_insert_with(|| {
+            self.age += 1;
+            self.age
+        });
+        let (_, gram) = self.open.entry(age).or_insert_with(|| (*key, Datagram::default()));
+        let size = piece.data.len();
+        if gram.pieces.iter().any(|(start, kept)| *start == frag.at && kept.data.len() == size) {
+            return;
+        }
+        if frag.at == 0 && gram.head.is_none() {
+            let mut head = packet[..frag.start].to_vec();
+            for at in frag.clear {
+                head[at..at + 2].fill(0);
+            }
+            gram.head = Some(head);
+            gram.lt = lt;
+        }
+        if !frag.more {
+            gram.total = Some(frag.at + size + frag.beyond);
+        }
+        let place = gram.pieces.partition_point(|(start, _)| *start <= frag.at);
+        gram.pieces.insert(place, (frag.at, Kept::of(piece)));
+        gram.bytes += size;
+        self.bytes += size;
+        if gram.is_whole() {
+            self.close(age, true, done);
+            return;
+        }
+        if gram.pieces.len() >= FRAGMENTS {
+            self.close(age, false, done);
+        }
+        while self.open.len() > DATAGRAMS || self.bytes > DATAGRAM_BYTES {
+            let Some(&oldest) = self.open.keys().next() else { break };
+            self.close(oldest, false, done);
+        }
+    }
+
+    fn close(&mut self, age: u64, whole: bool, done: &mut Vec<(Datagram, bool)>) {
+        if let Some((key, gram)) = self.open.remove(&age) {
+            self.ages.remove(&key);
+            self.bytes -= gram.bytes;
+            done.push((gram, whole));
+        }
+    }
+
+    fn rest(&mut self, done: &mut Vec<(Datagram, bool)>) {
+        for age in self.open.keys().copied().collect::<Vec<u64>>() {
+            self.close(age, false, done);
+        }
+    }
+}
+
 const BEYOND: u32 = 0xFFFF_FFFF;
+
+/// A TCP payload or a fragment in the packet `i` of a share; its candidates end at `cands`.
+#[derive(Clone, Copy)]
+struct Seg {
+    i: u32,
+    pay: u32,
+    pend: u32,
+    seq: u32,
+    lost: u32,
+    mark: u32,
+    cands: u32,
+    dir: u8,
+    syn: bool,
+    last: u8,
+    frag: bool,
+}
 
 #[derive(Default)]
 struct Found {
     hits: Vec<[u32; 3]>,
     ends: Vec<u32>,
-    segs: Vec<(u32, u8, u32, u32)>,
+    segs: Vec<Seg>,
+    cands: Vec<(u32, u32)>,
+    frags: Vec<(Fk, Fragment)>,
     machine: rx::Machine,
 }
 
@@ -636,6 +1416,45 @@ fn flag(flags: &mut Vec<u8>, flow: u32, value: u8) {
         flags.resize(flow as usize + 1, 0);
     }
     flags[flow as usize] = value;
+}
+
+/// The part of a packet that others may go on from: a TCP payload or a fragment.
+fn stretch(data: &[u8], d: &Desc, i: u32, parts: &mut Vec<Layer>, frags: &mut Vec<(Fk, Fragment)>) -> Option<Seg> {
+    let Hit::Ip(h) = dissect(data, 0, data.len(), d.lt, (data.len() as u64) < d.wire, parts) else { return None };
+    if !h.frag && !h.tcp {
+        return None;
+    }
+    let tcp = if h.tcp { tcp_payload(data, &h) } else { None };
+    let mut seg =
+        Seg { i, pay: 0, pend: 0, seq: 0, lost: 0, mark: 0, cands: 0, dir: 0, syn: false, last: 0, frag: h.frag };
+    if h.frag {
+        let key = frag_key(data, &h);
+        let frag = fragment(data, &key)?;
+        seg.pay = frag.start as u32;
+        seg.pend = frag.end as u32;
+        seg.mark = tcp.filter(|t| t.0 >= frag.start).map_or(u32::MAX, |t| (t.0 - frag.start) as u32);
+        frags.push((key, frag));
+        return Some(seg);
+    }
+    let (pay, pend, seq, syn) = tcp?;
+    seg.pay = pay as u32;
+    seg.pend = pend as u32;
+    seg.seq = seq;
+    seg.syn = syn;
+    seg.dir = direction(&h);
+    seg.lost = if pend == data.len() { h.beyond as u32 } else { 0 };
+    seg.last = data[pend - 1];
+    Some(seg)
+}
+
+/// Where a match of `p` may start that is not over at the end of data[from..].
+fn begins(data: &[u8], from: usize, p: &Pattern, mut found: impl FnMut(usize)) {
+    let (first, mask) = (p.pat[0], p.mask[0]);
+    for q in from.max((data.len() + 1).saturating_sub(p.pat.len()))..data.len() {
+        if data[q] & mask == first && p.at(&data[q..]) {
+            found(q - from);
+        }
+    }
 }
 
 /// `settled`: flows whose packets are not looked at any more.  `too_costly`: set by the share an expression gave up in.
@@ -651,7 +1470,10 @@ fn search_frames(
     out.hits.clear();
     out.ends.clear();
     out.segs.clear();
-    let mut parts: Vec<Part> = Vec::new();
+    out.cands.clear();
+    out.frags.clear();
+    let literals = pats.masked.len() as u32;
+    let mut parts: Vec<Layer> = Vec::new();
     for (i, d) in descs.iter().enumerate() {
         if too_costly.load(Ordering::Relaxed) {
             return;
@@ -661,24 +1483,89 @@ fn search_frames(
             continue;
         }
         let data = &win[d.start as usize..(d.start + d.len) as usize];
-        for (idx, p) in &pats.masked {
+        let seg = if seams { stretch(data, d, i as u32, &mut parts, &mut out.frags) } else { None };
+        let open = seg.filter(|s| s.pay < s.pend);
+        for (which, (idx, p)) in pats.masked.iter().enumerate() {
             let value = (idx << 16) | p.pat.len() as u32;
             matches(data, p, |at| out.hits.push([d.n, at as u32, value]));
+            if let Some(s) = open {
+                begins(&data[..s.pend as usize], s.pay as usize, p, |q| out.cands.push((which as u32, q as u32)));
+            }
         }
-        for (idx, program) in &pats.programs {
+        let watch = open.map(|s| rx::Watch {
+            start: s.pay as usize,
+            near: (s.pay as usize).max((s.pend as usize).saturating_sub(RX_REACH)),
+            end: s.pend as usize,
+            mark: s.pay.saturating_add(s.mark) as usize,
+        });
+        for (which, (idx, program)) in pats.programs.iter().enumerate() {
             let hits = &mut out.hits;
             let found = |at: usize, len: usize| hits.push([d.n, at as u32, (idx << 16) | len.min(0x7FFF) as u32]);
-            if program.find(data, &mut out.machine, found).is_err() {
+            let (cands, start) = (&mut out.cands, watch.as_ref().map_or(0, |w| w.start));
+            let open = |q: usize| cands.push((literals + which as u32, (q - start) as u32));
+            if program.find(data, &mut out.machine, watch.as_ref(), found, open).is_err() {
                 too_costly.store(true, Ordering::Relaxed);
                 return;
             }
         }
         out.ends.push(out.hits.len() as u32);
-        if seams {
-            if let Some((pay, pend, true, dir)) = payload(data, d, &mut parts, false) {
-                out.segs.push((i as u32, dir, pay as u32, pend as u32));
-            }
+        if let Some(mut s) = seg {
+            s.cands = out.cands.len() as u32;
+            out.segs.push(s);
         }
+    }
+}
+
+/// Without the matches of an expression that lie wholly inside one of its matches that goes on.
+fn uncovered(rec: &mut Vec<[u32; 3]>, covered: &mut Vec<[u32; 4]>) {
+    covered.sort_unstable();
+    covered.dedup();
+    if covered.is_empty() {
+        return;
+    }
+    rec.retain(|&[frame, off, what]| {
+        let end = off + (what & 0x7FFF);
+        let from = covered.partition_point(|c| (c[0], c[1]) < (frame, what >> 16));
+        what & 0x8000 != 0
+            || !covered[from..]
+                .iter()
+                .take_while(|c| (c[0], c[1]) == (frame, what >> 16) && c[2] <= off)
+                .any(|c| end <= c[3])
+    });
+}
+
+/// Hits in the order they are come upon; after `limit` of them only the flows of the others are noted.
+struct Record {
+    hits: Vec<[u32; 3]>,
+    covered: Vec<[u32; 4]>,
+    beyond: Vec<u8>,
+    limit: usize,
+    cut: bool,
+}
+
+impl Record {
+    fn note(&mut self, flow: u32) {
+        if flagged(&self.beyond, flow) == 0 {
+            flag(&mut self.beyond, flow, if self.cut { 2 } else { 1 });
+        }
+    }
+
+    /// The hits of one packet, and the ones over borders that came to light with it.
+    fn settle(&mut self, flow: u32, hits: &[[u32; 3]], seams: &mut Seams) {
+        if !hits.is_empty() {
+            self.note(flow);
+        }
+        for &(_, flow) in &seams.found {
+            self.note(flow);
+        }
+        if !self.cut {
+            self.hits.extend_from_slice(hits);
+            self.hits.extend(seams.found.iter().map(|f| f.0));
+            self.covered.extend_from_slice(&seams.covered);
+            self.cut = self.hits.len() >= self.limit;
+        }
+        seams.found.clear();
+        seams.covered.clear();
     }
 }
 
@@ -687,112 +1574,82 @@ fn search_frames(
 pub fn search(path: &str, folder: &str, pattern_file: &str, out: &str, limit: usize) -> io::Result<(usize, bool)> {
     let pats = read_patterns(pattern_file)?;
     let mut frames = Frames::open(path, Path::new(folder))?;
-    let tail_n = pats.masked.iter().map(|(_, p)| p.pat.len()).max().unwrap_or(1) - 1;
+    let seams = !pats.programs.is_empty() || pats.masked.iter().any(|(_, p)| p.pat.len() > 1);
     let threads = threads();
     let mut found: Vec<Mutex<Found>> = Vec::new();
-    let mut slots: FxMap<u64, u32> = FxMap::default();
-    let mut tails: Vec<u8> = Vec::new();
-    let mut sizes: Vec<u8> = Vec::new();
-    let mut rec: Vec<[u32; 3]> = Vec::new();
-    let mut cut = false;
-    let mut beyond: Vec<u8> = Vec::new();
+    let mut streams = Streams::new(&pats, frames.meta.flows);
+    let mut grams = Datagrams::default();
+    let mut done: Vec<(Datagram, bool)> = Vec::new();
+    let mut rec = Record { hits: Vec::new(), covered: Vec::new(), beyond: Vec::new(), limit, cut: false };
     let too_costly = AtomicBool::new(false);
+    let costly = || bad("regex: more steps than a packet may cost");
     while frames.batch()? {
         let descs = &frames.descs;
         let win = &frames.buf[..frames.len];
-        tick(descs[0].n as u64, frames.total, Some(rec.len()));
-        let settled = if cut { Some(&beyond[..]) } else { None };
-        let work =
-            |d: &[Desc], w: &[u8], o: &mut Found| search_frames(d, w, &pats, tail_n > 0, settled, &too_costly, o);
+        tick(descs[0].n as u64, frames.total, Some(rec.hits.len()));
+        let settled = if rec.cut { Some(&rec.beyond[..]) } else { None };
+        let work = |d: &[Desc], w: &[u8], o: &mut Found| search_frames(d, w, &pats, seams, settled, &too_costly, o);
         let per = spread(descs, win, threads, &mut found, &work);
         if too_costly.load(Ordering::Relaxed) {
-            return Err(bad("regex: more steps than a packet may cost"));
+            return Err(costly());
         }
         for (part, share) in descs.chunks(per).zip(found.iter_mut()) {
             let share = share.get_mut().unwrap_or_else(|e| e.into_inner());
-            let (mut taken, mut seg) = (0usize, 0usize);
+            let (mut taken, mut cands) = (0usize, 0usize);
+            let mut segs = share.segs.iter().peekable();
+            let mut frags = share.frags.iter();
             for (i, d) in part.iter().enumerate() {
-                let end = share.ends[i] as usize;
-                let segment = if seg < share.segs.len() && share.segs[seg].0 == i as u32 {
-                    seg += 1;
-                    Some(share.segs[seg - 1])
-                } else {
-                    None
-                };
-                if cut && flagged(&beyond, d.flow) != 0 {
-                    taken = end;
+                let hits = &share.hits[taken..share.ends[i] as usize];
+                taken = share.ends[i] as usize;
+                let seg = segs.next_if(|s| s.i == i as u32);
+                let near = seg.map_or(&[][..], |s| &share.cands[cands..s.cands as usize]);
+                cands += near.len();
+                let frag = seg.filter(|s| s.frag).and_then(|_| frags.next());
+                if rec.cut && flagged(&rec.beyond, d.flow) != 0 {
                     continue;
                 }
-                let kept = rec.len();
-                rec.extend_from_slice(&share.hits[taken..end]);
-                taken = end;
-                if let Some((_, dir, pay, pend)) = segment {
-                    let data = &win[(d.start + pay) as usize..(d.start + pend) as usize];
-                    let last = &data[data.len().saturating_sub(tail_n)..];
-                    let key = ((d.flow as u64) << 1) | dir as u64;
-                    match slots.get(&key) {
-                        None => {
-                            if slots.len() >= SEAMS {
-                                slots.clear();
-                                tails.clear();
-                                sizes.clear();
-                            }
-                            slots.insert(key, sizes.len() as u32);
-                            sizes.push(last.len() as u8);
-                            tails.extend_from_slice(last);
-                            tails.resize(sizes.len() * tail_n, 0);
-                        }
-                        Some(&slot) => {
-                            let at = slot as usize * tail_n;
-                            let have = sizes[slot as usize] as usize;
-                            let prev = &mut tails[at..at + tail_n];
-                            for (idx, p) in &pats.masked {
-                                let size = p.pat.len();
-                                if !p.inner[data[0] as usize] {
-                                    continue;
-                                }
-                                let most = have.min(size - 1);
-                                let least = size.saturating_sub(data.len()).max(1);
-                                let end = prev[have - 1];
-                                for q in (least..=most).rev() {
-                                    if end & p.mask[q - 1] == p.pat[q - 1]
-                                        && data[0] & p.mask[q] == p.pat[q]
-                                        && (0..q).all(|k| prev[have - q + k] & p.mask[k] == p.pat[k])
-                                        && (q..size).all(|k| data[k - q] & p.mask[k] == p.pat[k])
-                                    {
-                                        rec.push([d.n, pay, (idx << 16) | 0x8000 | (size - q) as u32]);
-                                        break;
-                                    }
-                                }
-                            }
-                            if last.len() >= tail_n {
-                                prev.copy_from_slice(last);
-                                sizes[slot as usize] = tail_n as u8;
-                            } else {
-                                let keep = have.min(tail_n - last.len());
-                                prev.copy_within(have - keep..have, 0);
-                                prev[keep..keep + last.len()].copy_from_slice(last);
-                                sizes[slot as usize] = (keep + last.len()) as u8;
-                            }
+                if let Some(s) = seg {
+                    if frag.is_some() || !streams.goes_on(d.flow, s, near) {
+                        let data = &win[d.start as usize..(d.start + d.len) as usize];
+                        let piece = Piece {
+                            frame: d.n,
+                            flow: d.flow,
+                            off: s.pay,
+                            data: &data[s.pay as usize..s.pend as usize],
+                            before: data[s.pay as usize - 1],
+                            mark: s.mark,
+                            cands: near,
+                        };
+                        if let Some((key, frag)) = frag {
+                            grams.add(key, d.lt, data, frag, &piece, &mut done);
+                            done.drain(..).for_each(|(gram, whole)| streams.datagram(&gram, whole));
+                        } else {
+                            streams.packet(&piece, s);
                         }
                     }
                 }
-                if cut {
-                    if rec.len() > kept {
-                        rec.truncate(kept);
-                        flag(&mut beyond, d.flow, 2);
-                    }
-                } else {
-                    if rec.len() > kept {
-                        flag(&mut beyond, d.flow, 1);
-                    }
-                    cut = rec.len() >= limit;
+                if !hits.is_empty() || !streams.seams.found.is_empty() || limit == 0 {
+                    rec.settle(d.flow, hits, &mut streams.seams);
                 }
             }
         }
+        if streams.seams.failed {
+            return Err(costly());
+        }
     }
+    grams.rest(&mut done);
+    done.drain(..).for_each(|(gram, _)| streams.datagram(&gram, false));
+    streams.finish();
+    if streams.seams.failed {
+        return Err(costly());
+    }
+    if !streams.seams.found.is_empty() {
+        rec.settle(0, &[], &mut streams.seams);
+    }
+    let Record { hits: mut rec, mut covered, beyond, cut, .. } = rec;
     rec.sort_unstable();
     rec.dedup();
+    uncovered(&mut rec, &mut covered);
     let mut raw: Vec<u8> = Vec::with_capacity(rec.len() * 12);
     for r in &rec {
         for v in r {
@@ -830,6 +1687,7 @@ struct Packet {
 struct Digested {
     packets: Vec<Packet>,
     strings: Vec<(u64, u32, u32)>,
+    frags: Vec<(u32, Fk, Fragment)>,
 }
 
 #[inline]
@@ -846,61 +1704,75 @@ fn filler(b: &[u8]) -> bool {
 fn digest_frames(descs: &[Desc], win: &[u8], out: &mut Digested) {
     out.packets.clear();
     out.strings.clear();
-    let mut parts: Vec<Part> = Vec::new();
-    for d in descs {
+    out.frags.clear();
+    let mut parts: Vec<Layer> = Vec::new();
+    for (i, d) in descs.iter().enumerate() {
         let data = &win[d.start as usize..(d.start + d.len) as usize];
-        let Some((pay, pend, _, dir)) = payload(data, d, &mut parts, true) else { continue };
-        let body = &data[pay..pend];
-        let size = body.len();
-        let at = d.start + pay as u32;
-        let mut p = Packet {
-            n: d.n,
-            flow: d.flow,
-            dir,
-            pay: pay as u32,
-            at,
-            size: size as u32,
-            payload: 0,
-            prefix: 0,
-            head: 0,
-            strings: 0,
-        };
-        if size >= 24 && !filler(&body[..size.min(4096)]) {
-            p.payload = md5_key(&(size as u32).to_le_bytes(), &body[..size.min(4096)]);
-        }
-        if size >= 16 && !filler(&body[..16]) {
-            p.prefix = md5_key(&[], &body[..16]);
-        }
-        if size >= 8 && !filler(&body[..size.min(32)]) {
-            p.head = md5_key(&[], &body[..size.min(32)]);
-        }
-        let mut runs = 0;
-        let mut at = 7;
-        while at < size && runs < 32 {
-            if !printable(body[at]) {
-                at += 8;
-                continue;
+        let hit = dissect(data, 0, data.len(), d.lt, (data.len() as u64) < d.wire, &mut parts);
+        let Hit::Ip(h) = hit else { continue };
+        if h.frag {
+            let key = frag_key(data, &h);
+            if let Some(frag) = fragment(data, &key) {
+                out.frags.push((i as u32, key, frag));
             }
-            let mut s = at;
-            while s > 0 && printable(body[s - 1]) {
-                s -= 1;
-            }
-            let mut e = at + 1;
-            while e < size && printable(body[e]) {
-                e += 1;
-            }
-            if e - s >= 8 {
-                let ln = (e - s).min(64);
-                if !filler(&body[s..s + ln]) {
-                    out.strings.push((md5_key(&[], &body[s..s + ln]), (pay + s) as u32, ln as u32));
-                    p.strings += 1;
-                }
-                runs += 1;
-            }
-            at = e + 8;
+        } else if let Some((pay, pend, dir)) = payload(data, &h) {
+            digest_payload(data, d, pay, pend, dir, out);
         }
-        out.packets.push(p);
     }
+}
+
+/// What the payload [pay, pend) of a packet adds.
+fn digest_payload(data: &[u8], d: &Desc, pay: usize, pend: usize, dir: u8, out: &mut Digested) {
+    let body = &data[pay..pend];
+    let size = body.len();
+    let at = d.start + pay as u32;
+    let mut p = Packet {
+        n: d.n,
+        flow: d.flow,
+        dir,
+        pay: pay as u32,
+        at,
+        size: size as u32,
+        payload: 0,
+        prefix: 0,
+        head: 0,
+        strings: 0,
+    };
+    if size >= 24 && !filler(&body[..size.min(4096)]) {
+        p.payload = md5_key(&(size as u32).to_le_bytes(), &body[..size.min(4096)]);
+    }
+    if size >= 16 && !filler(&body[..16]) {
+        p.prefix = md5_key(&[], &body[..16]);
+    }
+    if size >= 8 && !filler(&body[..size.min(32)]) {
+        p.head = md5_key(&[], &body[..size.min(32)]);
+    }
+    let mut runs = 0;
+    let mut at = 7;
+    while at < size && runs < 32 {
+        if !printable(body[at]) {
+            at += 8;
+            continue;
+        }
+        let mut s = at;
+        while s > 0 && printable(body[s - 1]) {
+            s -= 1;
+        }
+        let mut e = at + 1;
+        while e < size && printable(body[e]) {
+            e += 1;
+        }
+        if e - s >= 8 {
+            let ln = (e - s).min(64);
+            if !filler(&body[s..s + ln]) {
+                out.strings.push((md5_key(&[], &body[s..s + ln]), (pay + s) as u32, ln as u32));
+                p.strings += 1;
+            }
+            runs += 1;
+        }
+        at = e + 8;
+    }
+    out.packets.push(p);
 }
 
 struct Table {
@@ -1146,64 +2018,133 @@ fn write_u64s(path: &Path, values: &[u64]) -> io::Result<()> {
 }
 
 /// Write the d_* files of `folder`.
+/// What the payloads add to, in the order of the capture.
+struct Digest {
+    tables: Vec<Table>,
+    spoke: Vec<u8>,
+    first: Vec<u8>,
+    count: Vec<u8>,
+    sizes: Vec<u16>,
+    sides: Vec<u8>,
+    sims: Sims,
+}
+
+impl Digest {
+    /// One payload with its strings; `place` says for a position in its packet which frame and offset that is.
+    fn add(&mut self, p: &Packet, strings: &[(u64, u32, u32)], body: &[u8], place: impl Fn(u32) -> (u32, u32)) {
+        let f = p.flow as usize;
+        let (n, pay) = place(p.pay);
+        if p.payload != 0 {
+            self.tables[0].add(p.payload, n, pay, p.size.min(4096));
+        }
+        if p.prefix != 0 {
+            self.tables[1].add(p.prefix, n, pay, 16);
+        }
+        let who = 2 * f + p.dir as usize;
+        if self.spoke[who] & 1 == 0 {
+            self.spoke[who] |= 1;
+            if p.head != 0 {
+                self.tables[2].add(p.head, n, pay, p.size.min(32));
+            }
+        }
+        for &(key, off, ln) in strings {
+            let (n, off) = place(off);
+            self.tables[3].add(key, n, off, ln);
+        }
+        let c = self.count[f] as usize;
+        if c < 8 {
+            if c == 0 {
+                self.first[f] = p.dir + 1;
+            }
+            self.sides[8 * f + c] = (self.first[f] != p.dir + 1) as u8;
+            self.sizes[8 * f + c] = p.size.min(65535) as u16;
+            self.count[f] = c as u8 + 1;
+        }
+        if self.spoke[who] & 2 == 0 {
+            self.sims.add(p.flow, p.dir as usize, body, &mut self.spoke);
+        }
+    }
+
+    /// A datagram put together from its fragments, as far as it is there.
+    fn datagram(&mut self, gram: &Datagram) {
+        let Some(head) = gram.head.as_ref().map(Vec::len) else { return };
+        let (packet, parts) = gram.packet();
+        let Hit::Ip(h) = dissect(&packet, 0, packet.len(), gram.lt, true, &mut Vec::new()) else { return };
+        let Some((pay, pend, dir)) = payload(&packet, &h).filter(|p| !h.frag && p.0 >= head) else { return };
+        let flow = gram.pieces[parts[0].1].1.flow;
+        let whole = Desc { n: 0, flow, lt: gram.lt, start: 0, len: packet.len() as u32, wire: 0 };
+        let mut out = Digested::default();
+        digest_payload(&packet, &whole, pay, pend, dir, &mut out);
+        let place = |at: u32| {
+            let at = at as usize - head;
+            let (pos, k, over) = parts[parts.partition_point(|p| p.0 <= at) - 1];
+            let kept = &gram.pieces[k].1;
+            (kept.frame, kept.off + (over + at - pos) as u32)
+        };
+        for p in &out.packets {
+            self.add(p, &out.strings, &packet[pay..pend], place);
+        }
+    }
+}
+
 pub fn digest(path: &str, folder: &str) -> io::Result<()> {
     let dir = Path::new(folder);
     let mut frames = Frames::open(path, dir)?;
     let flows = frames.meta.flows;
-    let mut tables: Vec<Table> = KINDS.iter().map(|_| Table { seen: FxMap::default(), full: false }).collect();
-    let mut spoke = vec![0u8; 2 * flows];
-    let mut first = vec![0u8; flows];
-    let mut count = vec![0u8; flows];
-    let mut sizes = vec![0u16; 8 * flows];
-    let mut sides = vec![0u8; 8 * flows];
     let threads = threads();
-    let mut sims = Sims::new(clients(dir, flows)?, threads);
-    let mut done: Vec<Mutex<Digested>> = Vec::new();
+    let mut all = Digest {
+        tables: KINDS.iter().map(|_| Table { seen: FxMap::default(), full: false }).collect(),
+        spoke: vec![0u8; 2 * flows],
+        first: vec![0u8; flows],
+        count: vec![0u8; flows],
+        sizes: vec![0u16; 8 * flows],
+        sides: vec![0u8; 8 * flows],
+        sims: Sims::new(clients(dir, flows)?, threads),
+    };
+    let mut shares: Vec<Mutex<Digested>> = Vec::new();
+    let mut grams = Datagrams::default();
+    let mut done: Vec<(Datagram, bool)> = Vec::new();
     while frames.batch()? {
         let descs = &frames.descs;
         tick(descs[0].n as u64, frames.total, None);
         let win = &frames.buf[..frames.len];
-        let per = spread(descs, win, threads, &mut done, &digest_frames);
-        for share in done.iter_mut().take((descs.len() + per - 1) / per) {
+        let per = spread(descs, win, threads, &mut shares, &digest_frames);
+        if descs.iter().any(|d| d.flow as usize >= flows) {
+            return Err(bad("pkt_flow.u32 names a flow meta.json does not have"));
+        }
+        for (part, share) in descs.chunks(per).zip(shares.iter_mut()) {
             let share = share.get_mut().unwrap_or_else(|e| e.into_inner());
+            let mut frags = share.frags.iter().peekable();
             let mut string = 0usize;
+            let mut gather = |all: &mut Digest, before: u32| {
+                while let Some((i, key, frag)) = frags.next_if(|f| part[f.0 as usize].n < before) {
+                    let d = &part[*i as usize];
+                    let data = &win[d.start as usize..(d.start + d.len) as usize];
+                    let piece = Piece {
+                        frame: d.n,
+                        flow: d.flow,
+                        off: frag.start as u32,
+                        data: &data[frag.start..frag.end],
+                        before: 0,
+                        mark: 0,
+                        cands: &[],
+                    };
+                    grams.add(key, d.lt, data, frag, &piece, &mut done);
+                    done.drain(..).for_each(|(gram, _)| all.datagram(&gram));
+                }
+            };
             for p in &share.packets {
-                let f = p.flow as usize;
-                if f >= flows {
-                    return Err(bad("pkt_flow.u32 names a flow meta.json does not have"));
-                }
-                if p.payload != 0 {
-                    tables[0].add(p.payload, p.n, p.pay, p.size.min(4096));
-                }
-                if p.prefix != 0 {
-                    tables[1].add(p.prefix, p.n, p.pay, 16);
-                }
-                let who = 2 * f + p.dir as usize;
-                if spoke[who] & 1 == 0 {
-                    spoke[who] |= 1;
-                    if p.head != 0 {
-                        tables[2].add(p.head, p.n, p.pay, p.size.min(32));
-                    }
-                }
-                for &(key, off, ln) in &share.strings[string..string + p.strings as usize] {
-                    tables[3].add(key, p.n, off, ln);
-                }
+                gather(&mut all, p.n);
+                let strings = &share.strings[string..string + p.strings as usize];
                 string += p.strings as usize;
-                let c = count[f] as usize;
-                if c < 8 {
-                    if c == 0 {
-                        first[f] = p.dir + 1;
-                    }
-                    sides[8 * f + c] = (first[f] != p.dir + 1) as u8;
-                    sizes[8 * f + c] = p.size.min(65535) as u16;
-                    count[f] = c as u8 + 1;
-                }
-                if spoke[who] & 2 == 0 {
-                    sims.add(p.flow, p.dir as usize, &win[p.at as usize..(p.at + p.size) as usize], &mut spoke);
-                }
+                all.add(p, strings, &win[p.at as usize..(p.at + p.size) as usize], |at| (p.n, at));
             }
+            gather(&mut all, u32::MAX);
         }
     }
+    grams.rest(&mut done);
+    done.iter().for_each(|(gram, _)| all.datagram(gram));
+    let Digest { mut tables, mut spoke, count, sizes, sides, mut sims, .. } = all;
     sims.finish(&mut spoke);
 
     let mut per_flow = vec![0u64; flows];

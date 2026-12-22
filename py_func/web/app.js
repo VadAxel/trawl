@@ -96,11 +96,12 @@
   function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
   var TLSV = { 0x0300: 'ssl3', 0x0301: '1.0', 0x0302: '1.1', 0x0303: '1.2', 0x0304: '1.3' };
   function tlsText(v) { return TLSV[v] || (v ? '0x' + ('000' + v.toString(16)).slice(-4) : ''); }
-  var FLAGS = [[8388608, 'lead'], [2, 'bad'], [4, 'badfp'], [128, 'scan'], [16, 'beacon'], [2097152, 'guess'], [4194304, 'fanout'], [1, 'noise'],
+  var FLAGS = [[8388608, 'lead'], [2, 'bad'], [4, 'badfp'], [128, 'scan'], [16, 'beacon'], [2097152, 'guess'], [4194304, 'fanout'], [16777216, 'drop'], [1, 'noise'],
     [8, 'rare'], [32, 'rarefp'], [64, 'thin'], [256, 'syn'], [2048, 'offport'], [4096, 'login'], [8192, 'damaged'], [16384, 'selfsigned'],
-    [65536, 'dnstun'], [131072, 'icmptun'], [262144, 'upload'], [524288, 'frag'], [1048576, 'inbound']];
-  var CHIPS = [['lead', 'lead'], ['scan', 'scan'], ['bad', 'bad ip'], ['badfp', 'bad fp'], ['guess', 'guess'], ['fanout', 'fanout'], ['beacon', 'beacon']];
-  var MORE = ['rare', 'rarefp', 'thin', 'offport', 'login', 'selfsigned', 'damaged', 'tunnel', 'upload', 'dnstun', 'icmptun', 'frag', 'syn', 'internal', 'external', 'inbound'];
+    [65536, 'dnstun'], [131072, 'icmptun'], [262144, 'upload'], [524288, 'frag'], [1048576, 'inbound'],
+    [33554432, 'certname'], [67108864, 'expired'], [134217728, 'nxdomain'], [268435456, 'roast'], [536870912, 'long']];
+  var CHIPS = [['lead', 'lead'], ['scan', 'scan'], ['bad', 'bad ip'], ['badfp', 'bad fp'], ['guess', 'guess'], ['fanout', 'fanout'], ['drop', 'drop'], ['beacon', 'beacon']];
+  var MORE = ['rare', 'rarefp', 'thin', 'offport', 'login', 'selfsigned', 'damaged', 'tunnel', 'upload', 'dnstun', 'icmptun', 'frag', 'syn', 'internal', 'external', 'inbound', 'certname', 'expired', 'nxdomain', 'roast', 'long'];
   var HOT = { lead: 1, bad: 1, badfp: 1, scan: 1, beacon: 1 };
   var HELP = null, WHY = {}, KEY = {};
   function learn() {
@@ -294,7 +295,7 @@
   try { (JSON.parse(localStorage.getItem('trawl-cols')) || []).forEach(function (c) { COLS.forEach(function (x) { if (x.k === c[0]) { x.off = !c[1]; PICKED[x.k] = 1; } }); }); } catch (e) { }
   var HCOLS = [
     { t: 'time', w: 96, clock: 1, f: function (r) { return fClock(r[1], true); } }, { t: 'client', w: 130, f: function (r) { return r[2]; } },
-    { t: 'server', w: 130, f: function (r) { return r[3]; } }, { t: 'at', w: 56, num: 1, f: function (r) { return r[4] + (r[6] ? '…' : ''); } },
+    { t: 'server', w: 130, f: function (r) { return r[3]; } }, { t: 'at', w: 56, num: 1, f: function (r) { return r[11] ? 'dec' : r[4] + (r[6] ? '…' : ''); } },
     { t: 'match', w: 640, draw: function (d, r) { d.appendChild(el('span', 'm0', r[7])); d.appendChild(el('span', 'm1', r[8])); d.appendChild(el('span', 'm0', r[9])); } }
   ];
   var SCOLS = [
@@ -324,7 +325,8 @@
 
   function home() { return { sort: wide() ? 'time' : S.group === 'shared' ? 'kind' : 'bytes', desc: !special() || S.group === 'conv' }; }
   function homeOrder() { var h = home(); S.sort = h.sort; S.desc = h.desc; }
-  function isOpen(r) { return wide() ? r[3] === S.flow : S.group === 'hits' ? r[10] === S.flow && r[0] === S.frame : !S.group && r[0] === S.flow; }
+  function sameHit(r, h) { return !!h && S.view === 'stream' && r[4] === h[4] && r[5] === h[5] && r[10] === h[10] && r[12] === h[12]; }
+  function isOpen(r) { return wide() ? r[3] === S.flow : S.group === 'hits' ? r[10] === S.flow && (r[11] ? sameHit(r, S.hit) : r[0] === S.frame) : !S.group && r[0] === S.flow; }
   function colOf(cell) { return shown()[Array.prototype.indexOf.call(cell.parentNode.children, cell)]; }
   function sortedBy(c) { return !!c.sort && (c.sort === S.sort || (S.sort === 'bytes' && (c.sort === 'up' || c.sort === 'down'))); }
   function tagsOf(bits, period) {
@@ -383,6 +385,7 @@
   function openRow(r, i) {
     table.cur = i;
     if (wide()) { api('flow', { id: r[3] }).then(function (res) { S.view = 'items'; S.keys = ''; selectFlow(res.row); table.show(i); }); return; }
+    if (S.group === 'hits' && r[11]) { api('flow', { id: r[10] }).then(function (res) { S.view = 'stream'; S.keys = ''; selectFlow(res.row, undefined, r); table.show(i); }); return; }
     if (S.group === 'hits') { api('flow', { id: r[10] }).then(function (res) { S.view = 'packets'; S.keys = 'packets'; selectFlow(res.row, r[0]); table.show(i); }); return; }
     if (S.group === 'shared') { if (r[4]) { flowsView(); addTerms(split(r[4])); } return; }
     if (S.group === 'conv') { openConv(r); return; }
@@ -534,7 +537,7 @@
     if (e.pending) {
       var p = e.pending;
       if (stopping) { pendTimer = setTimeout(function () { if (stopping) stopSearch(); }, 300); return; }
-      note((p.what === 'comparing' ? 'comparing ' : 'searching ') + (p.total ? Math.floor(100 * p.done / p.total) + '%' : '') + (p.what === 'comparing' ? '' : '  ' + p.what));
+      note((p.what === 'comparing' ? 'comparing ' : 'searching ') + (p.what === 'decrypted' ? 'decrypted ' + p.done + ' of ' + p.total : (p.total ? Math.floor(100 * p.done / p.total) + '%' : '') + (p.what === 'comparing' ? '' : '  ' + p.what)));
       $('gmsg').classList.add('stop'); $('gmsg').title = 'stop';
       clearTimeout(pendTimer);
       pendTimer = setTimeout(function () { table.reset(); rest(); }, 300);
@@ -1033,16 +1036,17 @@
   function evidence(r) {
     var box = $('why'), flow = r[0];
     box.textContent = ''; box.hidden = true;
-    if (!tags(r).length) return;
     api('evidence', { stream: flow }).then(function (lines) {
       if (flow !== S.flow) return;
       lines.forEach(function (line) { box.appendChild(el('span', '', line)); });
       box.hidden = !lines.length;
     }).catch(function () { box.hidden = true; });
   }
-  function selectFlow(r, frame) {
+  function selectFlow(r, frame, hit) {
     var fresh = r[0] !== S.flow;
-    if (fresh) S.rawTls = false;
+    S.hit = hit || null;
+    if (fresh || hit) S.rawTls = false;
+    if (hit && S.sdir && S.sdir !== hit[12] + 1) turnSides(0);
     S.flow = r[0]; S.flowT0 = r[1]; S.frame = -1; S.want = frame === undefined ? -1 : frame;
     $('detail').hidden = false; $('split-detail').hidden = false;
     $('dtitle').textContent = r[2] ? r[2] + (r[3] ? ':' + r[3] : '') + ' → ' + r[4] + (r[5] ? ':' + r[5] : '') + '  ' + (r[8] || r[7]) : r[8];
@@ -1196,6 +1200,16 @@
     });
   }
   var streamGen = 0;
+  function streamHolds(chunks, hit) {
+    var p = 2 * hit[4], n = 2 * hit[8].length, got = '', i, v, text = '';
+    chunks.forEach(function (ch) {
+      if (ch[0] !== !hit[12]) return;
+      if (got.length < n && p < ch[1].length) { got += ch[1].substr(p, n - got.length); p = 0; } else p = Math.max(0, p - ch[1].length);
+    });
+    for (i = 0; i < got.length; i += 2) { v = parseInt(got.substr(i, 2), 16); text += v >= 32 && v < 127 ? String.fromCharCode(v) : '.'; }
+    return text === hit[8];
+  }
+  function turnSides(to) { S.sdir = to; $('sdir').textContent = ['\u21c4', '\u2192', '\u2190'][to]; }
   function loadStream() {
     var body = $('sbody'), g = ++streamGen; body.textContent = '';
     api('stream', { flow: S.flow, raw: S.rawTls ? 1 : undefined }).then(function (st) {
@@ -1205,20 +1219,41 @@
       $('sraw').hidden = !(open || (tls && tls.raw)); $('sraw').textContent = S.rawTls ? 'decrypted' : 'raw';
       $('sinfo').textContent = fBytes(st.bytes) + (st.cut ? ' …' : '') + (st.lost ? '   ' + fBytes(st.lost) + ' missing' : '') +
         (open ? '   decrypted ' + tls.version + (tls.why ? ', ' + tls.why : '') : tls && tls.why ? '   not decrypted: ' + tls.why : '');
-      st.chunks.forEach(function (ch) {
-        if (S.sdir && (S.sdir === 1) !== ch[0]) return;
-        var text = '', h = ch[1], i, v;
+      var sent = [0, 0], hit = open && S.hit && S.hit[10] === S.flow ? S.hit : null, marks = [];
+      function mark(box, text) { marks.push(box.appendChild(el('b', 'hit', text))); }
+      function streamText(h, at) {
+        var text = '', i, v;
         if (S.hexMode) {
           for (i = 0; i < h.length; i += 32) {
             var line = h.substr(i, 32), a = '';
             for (var j = 0; j < line.length; j += 2) { v = parseInt(line.substr(j, 2), 16); a += v >= 32 && v < 127 ? String.fromCharCode(v) : '.'; }
-            text += ('00000' + (i / 2).toString(16)).slice(-6) + '  ' + line.replace(/(..)/g, '$1 ') + ' '.repeat((32 - line.length) / 2 * 3) + ' ' + a + '\n';
+            text += ('00000' + (at + i / 2).toString(16)).slice(-6) + '  ' + line.replace(/(..)/g, '$1 ') + ' '.repeat((32 - line.length) / 2 * 3) + ' ' + a + '\n';
           }
         } else {
           for (i = 0; i < h.length; i += 2) { v = parseInt(h.substr(i, 2), 16); text += v === 10 || v === 9 || (v >= 32 && v < 127) ? String.fromCharCode(v) : v === 13 ? '' : '.'; }
         }
-        body.appendChild(el('div', ch[0] ? 'up' : 'down', text));
+        return text;
+      }
+      if (hit && !streamHolds(st.chunks, hit)) hit = null;
+      st.chunks.forEach(function (ch) {
+        var side = ch[0] ? 0 : 1, h = ch[1], from = sent[side], size = h.length / 2;
+        sent[side] += size;
+        if (S.sdir && S.sdir !== side + 1) return;
+        var box = el('div', ch[0] ? 'up' : 'down'), a = 0, b = 0;
+        if (hit && hit[12] === side) {
+          a = Math.max(0, Math.min(size, hit[4] - from)); b = Math.max(a, Math.min(size, hit[4] + hit[5] - from));
+          if (S.hexMode && b > a) { a -= a % 16; b = Math.min(size, Math.ceil(b / 16) * 16); }
+        }
+        box.appendChild(document.createTextNode(streamText(h.slice(0, 2 * a), 0)));
+        if (b > a) mark(box, streamText(h.slice(2 * a, 2 * b), a));
+        box.appendChild(document.createTextNode(streamText(h.slice(2 * b), b)));
+        body.appendChild(box);
       });
+      if (open && S.hit && S.hit[10] === S.flow && !hit) {
+        var far = body.appendChild(el('div', S.hit[12] ? 'down' : 'up', '… at ' + S.hit[4] + '  ' + S.hit[7]));
+        mark(far, S.hit[8]); far.appendChild(document.createTextNode(S.hit[9]));
+      }
+      if (marks.length) marks[0].scrollIntoView({ block: 'center' });
     });
   }
   $('sbody').addEventListener('contextmenu', function (ev) {
@@ -1228,7 +1263,7 @@
     openMenu(ev, [term, '-' + term], t);
   });
   $('shex').addEventListener('click', function () { S.hexMode = !S.hexMode; $('shex').textContent = S.hexMode ? 'text' : 'hex'; loadStream(); });
-  $('sdir').addEventListener('click', function () { S.sdir = ((S.sdir || 0) + 1) % 3; $('sdir').textContent = ['\u21c4', '\u2192', '\u2190'][S.sdir]; loadStream(); });
+  $('sdir').addEventListener('click', function () { turnSides(((S.sdir || 0) + 1) % 3); loadStream(); });
   $('sraw').addEventListener('click', function () { S.rawTls = !S.rawTls; loadStream(); });
   $('ssave').addEventListener('click', function (ev) {
     ev.stopPropagation();
@@ -1537,6 +1572,7 @@
       if (!st.summary) { pick(st, ''); $('lserr').textContent = 'keys loaded, now the capture'; $('lserr').className = 'note'; return; }
       $('overlay').hidden = true; header(st);
       if (S.flow >= 0) setView(S.view);
+      if (S.q) refresh();
     });
   }
   $('path').addEventListener('keydown', function (ev) {

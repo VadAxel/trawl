@@ -29,7 +29,7 @@ from urllib.parse import parse_qsl, unquote
 
 import copy
 
-from . import detect, engine_py, tlsdec, x509
+from . import detect, engine_py, h3, quicdec, tlsdec, x509
 from . import fingerprint as fp
 from .proto import APPS
 
@@ -60,7 +60,9 @@ _CIPHERS = {
     0x009E: "DHE_RSA_AES128_GCM_SHA256", 0x009F: "DHE_RSA_AES256_GCM_SHA384", 0x0033: "DHE_RSA_AES128_CBC_SHA",
     0x0039: "DHE_RSA_AES256_CBC_SHA",
 }
-_TLS_VER = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1", 0x0303: "TLS 1.2", 0x0304: "TLS 1.3"}
+_TLS_VER = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1", 0x0303: "TLS 1.2", 0x0304: "TLS 1.3",
+            0xFEFF: "DTLS 1.0", 0xFEFD: "DTLS 1.2", 0xFEFC: "DTLS 1.3", 0x0100: "DTLS 1.0 before its RFC"}
+_JA4_DTLS = {0xFEFF: "d1", 0xFEFD: "d2", 0xFEFC: "d3"}
 _DNS_TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 13: "HINFO", 15: "MX", 16: "TXT", 28: "AAAA",
               33: "SRV", 35: "NAPTR", 39: "DNAME", 43: "DS", 46: "RRSIG", 47: "NSEC", 48: "DNSKEY", 50: "NSEC3",
               52: "TLSA", 64: "SVCB", 65: "HTTPS", 99: "SPF", 257: "CAA"}
@@ -1327,35 +1329,49 @@ def cert_item(der, when):
 
 
 def tls(t, ctx):
+    return _handshake([message for side in (0, 1) for message in tls_handshakes(t.data[side])], ctx)
+
+
+def _over_dtls(h, version, *names):
+    """JA4 begins with the transport and its version: fingerprints of a hello that came in DTLS."""
+    for name in names:
+        h[name] = "d" + _JA4_DTLS.get(version, "00") + h[name][3:]
+
+
+def _handshake(messages, ctx, quic=False, dtls=False):
+    """The items of the hellos and certificates among handshake messages."""
     out = []
-    for side in (0, 1):
-        for kind, body in tls_handshakes(t.data[side]):
-            if kind == 1:
-                h = fp.client_hello(body)
-                if h:
-                    alpn, vers, ciphers = _hello_extras(body, True)
-                    out.append(item("tls", "client hello " + (h["sni"] or ""), h["ja4"], [
-                        ["sni", h["sni"]], ["alpn", ", ".join(alpn)],
-                        ["versions", ", ".join(_TLS_VER.get(v, "%04x" % v) for v in vers)],
-                        ["ciphers", " ".join(_CIPHERS.get(c, "%04x" % c) for c in ciphers)],
-                        ["ja4", h["ja4"]], ["ja4 string", h["ja4_raw"]], ["ja3", h["ja3"]], ["ja3 string", h["ja3_raw"]]]))
-            elif kind == 2:
-                h = fp.server_hello(body)
-                if h:
-                    alpn, _, ciphers = _hello_extras(body, False)
-                    name = _CIPHERS.get(ciphers[0], "%04x" % ciphers[0]) if ciphers else ""
-                    out.append(item("tls", "server hello " + _TLS_VER.get(h["version"], "%04x" % h["version"]), name, [
-                        ["version", _TLS_VER.get(h["version"], "%04x" % h["version"])], ["cipher", name],
-                        ["alpn", ", ".join(alpn)], ["ja4s", h["ja4s"]], ["ja4s string", h["ja4s_raw"]],
-                        ["ja3s", h["ja3s"]], ["ja3s string", h["ja3s_raw"]]]))
-            elif kind == 11 and len(body) >= 3:
-                p, end = 3, min(len(body), 3 + int.from_bytes(body[0:3], "big"))
-                while p + 3 <= end and len(out) < 40:
-                    ln = int.from_bytes(body[p:p + 3], "big")
-                    got = cert_item(body[p + 3:p + 3 + ln], ctx.t0)
-                    if got:
-                        out.append(got)
-                    p += 3 + ln
+    for kind, body in messages:
+        if kind == 1:
+            h = fp.client_hello(body, quic)
+            if h:
+                alpn, vers, ciphers = _hello_extras(body, True)
+                if dtls:
+                    _over_dtls(h, min([v for v in vers if v in _JA4_DTLS] or [int.from_bytes(body[:2], "big")]), "ja4", "ja4_raw")
+                out.append(item("tls", "client hello " + (h["sni"] or ""), h["ja4"], [
+                    ["sni", h["sni"]], ["alpn", ", ".join(alpn)],
+                    ["versions", ", ".join(_TLS_VER.get(v, "%04x" % v) for v in vers)],
+                    ["ciphers", " ".join(_CIPHERS.get(c, "%04x" % c) for c in ciphers)],
+                    ["ja4", h["ja4"]], ["ja4 string", h["ja4_raw"]], ["ja3", h["ja3"]], ["ja3 string", h["ja3_raw"]]]))
+        elif kind == 2:
+            h = fp.server_hello(body, quic)
+            if h:
+                alpn, _, ciphers = _hello_extras(body, False)
+                if dtls:
+                    _over_dtls(h, h["version"], "ja4s", "ja4s_raw")
+                name = _CIPHERS.get(ciphers[0], "%04x" % ciphers[0]) if ciphers else ""
+                out.append(item("tls", "server hello " + _TLS_VER.get(h["version"], "%04x" % h["version"]), name, [
+                    ["version", _TLS_VER.get(h["version"], "%04x" % h["version"])], ["cipher", name],
+                    ["alpn", ", ".join(alpn)], ["ja4s", h["ja4s"]], ["ja4s string", h["ja4s_raw"]],
+                    ["ja3s", h["ja3s"]], ["ja3s string", h["ja3s_raw"]]]))
+        elif kind == 11 and len(body) >= 3:
+            p, end = 3, min(len(body), 3 + int.from_bytes(body[0:3], "big"))
+            while p + 3 <= end and len(out) < 40:
+                ln = int.from_bytes(body[p:p + 3], "big")
+                got = cert_item(body[p + 3:p + 3 + ln], ctx.t0)
+                if got:
+                    out.append(got)
+                p += 3 + ln
     return out
 
 
@@ -2031,13 +2047,31 @@ def _telnet_text(raw):
     return _TELNET_ASIDE.sub(b"", raw[:closed]) + _TELNET_COMMAND.sub(b"", raw[closed:])
 
 
+TYPED = 1 << 14
+
+
+def _as_typed(raw):
+    """What a terminal was told, with the erased letters taken back; '' if it is no text."""
+    out = []
+    for c in bytes(raw).replace(b"\r\n", b"\n").replace(b"\r\x00", b"\n").replace(b"\r", b"\n").decode("utf-8", "replace"):
+        if c in "\b\x7f":
+            if out and out[-1] != "\n":
+                out.pop()
+        else:
+            out.append(c)
+    said = "".join(out).strip("\n\x00 ")
+    odd = sum(not (c.isprintable() or c in "\n\t\x1b\x03\x04\x00") or c == "\ufffd" for c in said)
+    return said if odd * 10 <= len(said) else ""
+
+
 def telnet(t, ctx):
-    """What was typed after a login and a password prompt."""
+    """What was typed after a login and a password prompt, and what was typed besides."""
     out = []
     want = None
     typed = bytearray()
     user = None
     shown = bytearray()
+    rest = bytearray()
     for side, chunk in t.chunks:
         text = _telnet_text(chunk)
         if side == 1:
@@ -2048,17 +2082,25 @@ def telnet(t, ctx):
             elif tail.endswith(b"password:"):
                 want, typed = "pass", bytearray()
         elif want:
-            typed += text
+            typed += text[:TYPED - len(typed)]
             if b"\r" in typed or b"\n" in typed:
-                value = re.split(rb"[\r\n]", bytes(typed))[0].decode("latin-1")
+                said, after = re.fullmatch(rb"([^\r\n]*)(?:\r\n|\r\x00|\r|\n)(.*)", bytes(typed), re.S).groups()
+                value = said.decode("latin-1")
                 if want == "user":
                     user = value
                 else:
                     out.append(login(user, value, "Telnet %s" % ctx.server))
                 want = None
+                rest += after[:TYPED]
+        elif len(rest) < TYPED:
+            rest += text[:TYPED]
     banner = txt(bytes(shown[:300]))
     if banner:
         out.insert(0, item("telnet", banner, "server text"))
+    said = _as_typed(rest)
+    if said:
+        out.append(item("telnet", "; ".join(filter(None, (x.strip() for x in said.split("\n")))), "typed by the user",
+                        [["typed", said]]))
     return out
 
 
@@ -2540,6 +2582,9 @@ def smb(t, ctx):
                 ["direction", "read from the server" if way == "read" else "written to the server"],
                 ["size on the server", str(known) if known else ""], ["bytes seen", str(covered(f[way]))],
                 ["complete", "no" if holes or cut else ""], ["missing", holes_text(holes)]]))
+    say = _Lines(out)
+    for pipe in _smb_pipes(sides):
+        _rpc_talk(pipe, say)
     if sealed:
         out.append(item("note", "encrypted SMB3 session", "%d messages that cannot be read" % sealed))
     if packed:
@@ -2655,48 +2700,442 @@ def ldap(t, ctx):
     return out
 
 
+FRAMES = 1 << 18
+MESSAGE = 1 << 16
+STATEMENT = 4000
+
+
+class _Bytes:
+    """A cursor over a message; reading past its end raises IndexError."""
+
+    __slots__ = ("data", "p", "end", "order")
+
+    def __init__(self, data, p=0, end=None, order="big"):
+        self.data, self.p, self.order = data, p, order
+        self.end = len(data) if end is None else min(end, len(data))
+
+    def skip(self, n):
+        at = self.p
+        if n < 0 or at + n > self.end:
+            raise IndexError
+        self.p = at + n
+        return at
+
+    def num(self, n):
+        at = self.skip(n)
+        return int.from_bytes(self.data[at:at + n], self.order)
+
+    def raw(self, n):
+        at = self.skip(n)
+        return bytes(self.data[at:at + n])
+
+    def left(self):
+        return self.end - self.p
+
+    def until_zero(self):
+        at = self.data.find(b"\x00", self.p, self.end)
+        if at < 0:
+            raise IndexError
+        out = bytes(self.data[self.p:at])
+        self.p = at + 1
+        return out
+
+
+class _Lines:
+    """Items of which each is listed once, with how often it came."""
+
+    def __init__(self, out):
+        self.out = out
+        self.have = {}
+
+    def add(self, kind, text, info="", fields=(), key=None):
+        """The item that stands for this line; None if the list is full."""
+        key = (kind, text, info) if key is None else key
+        have = self.have.get(key)
+        if have is None:
+            if len(self.out) >= MAX_ITEMS:
+                return None
+            have = self.have[key] = [item(kind, text, info, fields), 0]
+            self.out.append(have[0])
+        have[1] += 1
+        if have[1] == 2:
+            have[0]["fields"].append(["times", "2"])
+        elif have[1] > 2:
+            next(f for f in have[0]["fields"] if f[0] == "times")[1] = str(have[1])
+        return have[0]
+
+
+def _framed(side, head, measure, start=0):
+    """(start, end) of every message of one direction, ``measure`` telling the length of the one at a place.
+    After a gap or bytes that begin none it goes on with the next turn."""
+    d, p = side.data, start
+    for _ in range(FRAMES):
+        if p + head > len(d):
+            return
+        n = measure(d, p) if side.whole(p, p + head) else 0
+        if n >= head:
+            yield p, min(len(d), p + n)
+            p += n
+            continue
+        k = bisect.bisect_right(side.ends, p)
+        if k == len(side.ends):
+            return
+        p = side.ends[k]
+
+
+def _in_turn(told):
+    """Rows (moment, ...) of both sides in the order they were said."""
+    return sorted(told, key=lambda row: row[0])
+
+
+def _count(n, what):
+    return "%d %s%s" % (n, what, "" if n == 1 else "s")
+
+
+def _hex(raw, limit=64):
+    return bytes(raw[:limit]).hex() + ("…" if len(raw) > limit else "")
+
+
+def _text_or_hex(raw):
+    """A value of unknown type: as text if it is one."""
+    raw = bytes(raw[:MESSAGE])
+    try:
+        s = raw.rstrip(b"\x00").decode("utf-8")
+    except UnicodeDecodeError:
+        return _hex(raw)
+    return s if all(c.isprintable() or c in "\r\n\t" for c in s) else _hex(raw)
+
+
+def _statement(say, raw, info):
+    said = txt(raw, STATEMENT, True)
+    if said:
+        say.add("sql", said, info, [["statement", said if len(said) > 400 else ""]])
+
+
+_SNMP_ASKS = {0xA0: "get", 0xA1: "getnext", 0xA2: "response", 0xA3: "set", 0xA4: "trap", 0xA5: "getbulk", 0xA6: "inform",
+              0xA7: "trap", 0xA8: "report"}
+_SNMP_LEVELS = ("no authentication", "authenticated", "encrypted", "authenticated, encrypted")
+_SNMP_SYSTEM = {"1.3.6.1.2.1.1.%d.0" % n: name for n, name in enumerate(
+    ("sysDescr", "sysObjectID", "sysUpTime", "sysContact", "sysName", "sysLocation", "sysServices"), 1)}
+SNMP_NAMES = 200
+
+
+def _oid(b, e):
+    raw = bytes(b[e[1]:e[2]])
+    if len(raw) > 128:
+        return _hex(raw)
+    name = x509.oid(raw)
+    return "%s (%s)" % (name, _SNMP_SYSTEM[name]) if name in _SNMP_SYSTEM else name
+
+
+def _snmp_value(b, e):
+    tag, raw = e[0], bytes(b[e[1]:e[2]])
+    if tag in (0x02, 0x41, 0x42, 0x43, 0x46):
+        return str(int.from_bytes(raw[:16], "big", signed=tag == 2))
+    if tag == 0x06:
+        return _oid(b, e)
+    if tag == 0x40 and len(raw) == 4:
+        return ".".join(map(str, raw))
+    return {0x05: "", 0x80: "no such object", 0x81: "no such instance", 0x82: "end of view"}.get(tag) \
+        if tag in (0x05, 0x80, 0x81, 0x82) else _text_or_hex(raw)
+
+
+def _snmp_pairs(b, pdu):
+    """(request id, [(OID, value), ...]) of a PDU."""
+    kids = x509.children(b, pdu[1], pdu[2])
+    if not kids or kids[-1][0] != 0x30:
+        return 0, []
+    pairs = []
+    for row in x509.children(b, kids[-1][1], kids[-1][2]):
+        two = x509.children(b, row[1], row[2])
+        if len(two) == 2 and two[0][0] == 6:
+            pairs.append((_oid(b, two[0]), _snmp_value(b, two[1])))
+    return bytes(b[kids[0][1]:kids[0][2]]), pairs
+
+
+def _snmp_v3(b, kids, say):
+    """The user of a version 3 message -> the message inside, if it can be read."""
+    head = x509.children(b, kids[1][1], kids[1][2])
+    told = x509.tlv(b, kids[2][1], kids[2][2])
+    who = x509.children(b, told[1], told[2]) if told and told[0] == 0x30 else []
+    if len(head) >= 3 and head[2][2] > head[2][1] and len(who) >= 4:
+        user = txt(b[who[3][1]:who[3][2]])
+        if user:
+            say.add("snmp", "user %s" % user, "v3, %s" % _SNMP_LEVELS[b[head[2][1]] & 3],
+                    [["user", user], ["engine id", _hex(b[who[0][1]:who[0][2]])]])
+    inner = x509.children(b, kids[3][1], kids[3][2]) if kids[3][0] == 0x30 else []
+    return inner[2] if len(inner) >= 3 else None
+
+
+def _snmp_told(polls, version, name, pairs, asked):
+    """Adds what one message asks or answers to the line of its kind."""
+    poll = polls.setdefault((name, version), {"n": 0, "asked": {}, "answered": {}})
+    poll["n"] += asked
+    rows = poll["asked" if asked else "answered"]
+    for oid, value in pairs:
+        if len(rows) < SNMP_NAMES or oid in rows:
+            rows[oid] = value
+
+
 def snmp(t, ctx):
-    out = []
-    seen = set()
+    """The community or the user, what is asked and answered, every set and trap on a line of its own."""
+    out = ctx.found = []
+    say = _Lines(out)
+    polls, waiting = {}, {}
     for _, chunk in t.chunks:
         b = bytes(chunk)
         top = x509.tlv(b, 0, len(b))
         kids = x509.children(b, top[1], top[2]) if top and top[0] == 0x30 else []
-        if len(kids) >= 2 and kids[0][0] == 2 and kids[1][0] == 4 and b[kids[0][1]] in (0, 1):
-            name = bytes(b[kids[1][1]:kids[1][2]])
-            if name not in seen:
-                seen.add(name)
-                out.append(item("snmp", "community %s" % txt(name), "v1" if b[kids[0][1]] == 0 else "v2c",
-                                [["community", txt(name)]]))
+        if len(kids) < 2 or kids[0][0] != 2 or kids[0][2] - kids[0][1] != 1 or b[kids[0][1]] not in (0, 1, 3):
+            continue
+        version = {0: "v1", 1: "v2c", 3: "v3"}[b[kids[0][1]]]
+        pdu = None
+        if version == "v3":
+            pdu = _snmp_v3(b, kids, say) if len(kids) >= 4 else None
+        elif kids[1][0] == 4:
+            community = txt(b[kids[1][1]:kids[1][2]])
+            say.add("snmp", "community %s" % community, version, [["community", community]])
+            pdu = kids[2] if len(kids) >= 3 else None
+        name = _SNMP_ASKS.get(pdu[0]) if pdu else None
+        if name is None:
+            continue
+        ident, pairs = _snmp_pairs(b, pdu)
+        if name in ("set", "trap", "inform"):
+            for oid, value in pairs:
+                say.add("snmp", "%s %s = %s" % (name, oid, value), version, [["oid", oid], ["value", value]])
+        elif name in ("response", "report"):
+            asked = waiting.pop(ident, "")
+            if asked != "set":
+                _snmp_told(polls, version, asked or name, pairs, 0)
+        else:
+            _snmp_told(polls, version, name, pairs, 1)
+        if name in ("get", "getnext", "getbulk", "set"):
+            waiting[ident] = name
+    for (name, version), poll in polls.items():
+        asked, answered = list(poll["asked"]), ["%s = %s" % pair for pair in poll["answered"].items()]
+        if not asked and not answered:
+            continue
+        say.add("snmp", "%s %s" % (name, ", ".join(asked or list(poll["answered"]))),
+                "%s, %s" % (version, _count(poll["n"], "request")) if poll["n"] else version,
+                [["asked", "\n".join(asked)], ["answered", "\n".join(answered)]])
     return out
 
 
+_RADIUS_CODES = {1: "asked", 2: "accepted", 3: "rejected", 4: "accounting", 5: "accounting answered", 11: "challenged",
+                 12: "status asked", 40: "disconnect asked", 41: "disconnected", 42: "disconnect refused",
+                 43: "change asked", 44: "changed", 45: "change refused"}
+_RADIUS_ANSWERS = frozenset((2, 3, 5, 11, 41, 42, 44, 45))
+_RADIUS_RESULTS = frozenset(_RADIUS_CODES[code] for code in _RADIUS_ANSWERS)
+_RADIUS_TEXTS = {1: "user", 11: "filter", 18: "message", 30: "called station", 31: "calling station", 32: "NAS", 87: "port"}
+_RADIUS_ADDRESSES = {4: "NAS address", 8: "address"}
+_RADIUS_ACCOUNTING = {1: "start", 2: "stop", 3: "update", 7: "on", 8: "off"}
+
+
+def _radius_told(b):
+    """The attributes of a message that say who and where -> {label: value}"""
+    told = {}
+    cur = _Bytes(b, 20, int.from_bytes(b[2:4], "big"))
+    while cur.left() >= 2:
+        kind, n = cur.num(1), cur.num(1)
+        if n < 2 or n - 2 > cur.left():
+            break
+        raw = cur.raw(n - 2)
+        if kind in _RADIUS_TEXTS:
+            told.setdefault(_RADIUS_TEXTS[kind], txt(raw))
+        elif kind in _RADIUS_ADDRESSES and len(raw) == 4:
+            told.setdefault(_RADIUS_ADDRESSES[kind], ".".join(map(str, raw)))
+        elif kind == 95 and len(raw) == 16:
+            told.setdefault("NAS address", str(ipaddress.ip_address(raw)))
+        elif kind == 40 and len(raw) == 4:
+            told["accounting"] = _RADIUS_ACCOUNTING.get(raw[3], str(raw[3]))
+    return told
+
+
+def radius(t, ctx):
+    """Who asks to be let in, from where, and what the server answers; every user and place once."""
+    out = ctx.found = []
+    say = _Lines(out)
+    waiting = {}
+    for side, chunk in t.chunks:
+        b = bytes(chunk)
+        if len(b) < 20 or b[0] not in _RADIUS_CODES or not 20 <= int.from_bytes(b[2:4], "big") <= len(b):
+            continue
+        told = _radius_told(b)
+        answer = b[0] in _RADIUS_ANSWERS
+        asked = waiting.pop((1 - side, b[1]), None) if answer else None
+        if asked:
+            result = _RADIUS_CODES[b[0]]
+            before = asked["info"].split(", ")
+            if b[0] != 5 and result not in before:
+                asked["info"] = ", ".join([x for x in before if x in _RADIUS_RESULTS] + [result])
+            have = {k for k, _ in asked["fields"]}
+            asked["fields"] += [[k, v] for k, v in told.items() if k not in have]
+            continue
+        info = _RADIUS_CODES[b[0]] + (" " + told["accounting"] if "accounting" in told else "")
+        user = told.get("user", "")
+        found = say.add("radius", "user %s" % user if user else "no user named", info, list(told.items()),
+                        (b[0], *(told.get(k) for k in ("user", "NAS", "NAS address", "calling station", "accounting"))))
+        if found and not answer:
+            waiting[side, b[1]] = found
+    return out
+
+
+_NTP_CONTROL = {1: "read status", 2: "read variables", 3: "write variables", 4: "read clock", 5: "write clock", 6: "set trap",
+                8: "configure", 9: "save configuration", 10: "read monitored hosts", 11: "read lists", 12: "ask for a nonce",
+                31: "unset trap"}
+_NTP_PRIVATE = {0: "peer list", 1: "peer list", 4: "system info", 16: "system stats", 20: "monlist", 42: "monlist"}
+
+
+def ntp(t, ctx):
+    """Control and private messages, by which a server is questioned or made to flood another."""
+    asked = {}
+    for _, chunk in t.chunks:
+        b = bytes(chunk[:8])
+        mode = b[0] & 7 if b else 0
+        if len(b) < 8 or mode not in (6, 7):
+            continue
+        if mode == 6:
+            name = "control query, %s" % _NTP_CONTROL.get(b[1] & 31, "operation %d" % (b[1] & 31))
+            answer = b[1] & 0x80
+        else:
+            name = _NTP_PRIVATE.get(b[3], "request %d" % b[3])
+            name = name if name == "monlist" else "private query, %s" % name
+            answer = b[0] & 0x80
+        tally = asked.setdefault(name, [0, 0, 0, 0])
+        at = 2 if answer else 0
+        tally[at] += 1
+        tally[at + 1] += len(chunk)
+    return [item("ntp", name, "%s, %s; %s, %s" % (_count(n, "request"), size(told), _count(back, "answer"), size(got)))
+            for name, (n, told, back, got) in asked.items()]
+
+
+_MQTT_PROPERTY = {**dict.fromkeys((0x01, 0x17, 0x19, 0x24, 0x25, 0x28, 0x29, 0x2A), 1),
+                  **dict.fromkeys((0x13, 0x21, 0x22, 0x23), 2), **dict.fromkeys((0x02, 0x11, 0x18, 0x27), 4)}
+_MQTT_TEXTS = {0x03: 1, 0x08: 1, 0x09: 1, 0x12: 1, 0x15: 1, 0x16: 1, 0x1A: 1, 0x1C: 1, 0x1F: 1, 0x26: 2}
+MQTT_FILE = 256
+MQTT_NAME = 1024
+
+
+def _mqtt_size(d, p):
+    """The length of the packet at ``p`` with its head, 0 if none begins there."""
+    n = 0
+    for k in range(4):
+        if p + 1 + k >= len(d):
+            return 0
+        n |= (d[p + 1 + k] & 0x7F) << 7 * k
+        if not d[p + 1 + k] & 0x80:
+            return n + 2 + k if d[p] >> 4 else 0
+    return 0
+
+
+def _varint(cur):
+    n = 0
+    for k in range(4):
+        c = cur.num(1)
+        n |= (c & 0x7F) << 7 * k
+        if not c & 0x80:
+            return n
+    raise IndexError
+
+
+def _mqtt_text(cur):
+    return cur.raw(cur.num(2)).decode("utf-8", "replace")[:MQTT_NAME]
+
+
+def _mqtt_alias(cur):
+    """Steps over the properties of a version 5 packet -> the topic alias among them, or 0."""
+    size_ = _varint(cur)
+    inner = _Bytes(cur.data, cur.skip(size_), cur.p)
+    alias = 0
+    while inner.left():
+        kind = inner.num(1)
+        if kind in _MQTT_PROPERTY:
+            value = inner.num(_MQTT_PROPERTY[kind])
+            alias = value if kind == 0x23 else alias
+        elif kind in _MQTT_TEXTS:
+            for _ in range(_MQTT_TEXTS[kind]):
+                inner.skip(inner.num(2))
+        elif kind == 0x0B:
+            _varint(inner)
+        else:
+            break
+    return alias
+
+
+def _mqtt_connect(cur, out, ctx):
+    """The CONNECT packet -> the protocol level."""
+    cur.skip(cur.num(2))
+    level, flags = cur.num(1) & 0x7F, cur.num(1)
+    cur.skip(2)
+    if level == 5:
+        _mqtt_alias(cur)
+    client = _mqtt_text(cur)
+    will = ""
+    if flags & 0x04:
+        if level == 5:
+            _mqtt_alias(cur)
+        will = _mqtt_text(cur)
+        cur.skip(cur.num(2))
+    user = _mqtt_text(cur) if flags & 0x80 else ""
+    password = _mqtt_text(cur) if flags & 0x40 else ""
+    out.append(item("mqtt", "client %s" % client, user, [["client id", client], ["user", user], ["last will", will]]))
+    if flags & 0x40:
+        out.append(login(user, password, "MQTT %s" % ctx.server))
+    return level
+
+
+def _mqtt_publish(side, cur, first, v5, topics, say, ctx):
+    topic = _mqtt_text(cur)
+    if first >> 1 & 3:
+        cur.skip(2)
+    alias = _mqtt_alias(cur) if v5 else 0
+    if alias and topic:
+        topics[alias] = topic
+    topic = topic or topics.get(alias, "")
+    way = "published by the server" if side.side else "published by the client"
+    n = cur.left()
+    if n <= MQTT_FILE:
+        body = _text_or_hex(cur.raw(n)) if side.whole(cur.p, cur.end) else ""
+        say.add("mqtt", "topic %s" % topic, way, [["topic", topic], ["first payload", body]])
+    elif n <= ctx.room and len(say.out) < MAX_ITEMS:
+        ctx.room -= n
+        whole = side.whole(cur.p, cur.end)
+        say.out.append(file_item(topic, cur.raw(n), way, [["topic", topic], ["complete", "" if whole else "no"]]))
+
+
 def mqtt(t, ctx):
-    b = t.data[0]
-    try:
-        q = 3 if b[1] & 0x80 else 2
-        q += 2 + ((b[q] << 8) | b[q + 1])
-        flags = b[q + 1]
-        q += 4
-
-        def take():
-            nonlocal q
-            ln = (b[q] << 8) | b[q + 1]
-            val = b[q + 2:q + 2 + ln]
-            q += 2 + ln
-            return val.decode("utf-8", "replace")
-
-        client = take()
-        if flags & 0x04:
-            take(), take()
-        user = take() if flags & 0x80 else ""
-        pw = take() if flags & 0x40 else ""
-        out = [item("mqtt", "client %s" % client, user, [["client id", client], ["user", user]])]
-        if flags & 0x40:
-            out.append(login(user, pw, "MQTT %s" % ctx.server))
-        return out
-    except IndexError:
-        return []
+    """The client and its login, the topics it subscribes to, what is published; larger payloads are files."""
+    out = ctx.found = []
+    say = _Lines(out)
+    sides = (Side(t, 0), Side(t, 1))
+    level = 4
+    topics = ({}, {})
+    told = [(side.order(b), side.side, a, b) for side in sides for a, b in _framed(side, 2, _mqtt_size)]
+    for _, who, a, b in _in_turn(told):
+        side = sides[who]
+        kind = side.data[a] >> 4
+        cur = _Bytes(side.data, a + 1, b)
+        try:
+            _varint(cur)
+            if kind == 1 and not who:
+                level = _mqtt_connect(cur, out, ctx)
+            elif kind == 2 and who:
+                cur.skip(1)
+                if cur.num(1):
+                    refused(out, 0)
+            elif kind == 3:
+                _mqtt_publish(side, cur, side.data[a], level == 5, topics[who], say, ctx)
+            elif kind == 8:
+                cur.skip(2)
+                if level == 5:
+                    _mqtt_alias(cur)
+                while cur.left():
+                    topic = _mqtt_text(cur)
+                    cur.skip(1)
+                    say.add("mqtt", "topic %s" % topic, "subscribed", [["topic", topic]])
+        except IndexError:
+            continue
+    return out
 
 
 def redis(t, ctx):
@@ -2706,43 +3145,194 @@ def redis(t, ctx):
     return [login((m.group(1) or b"").decode("latin-1"), m.group(2).decode("latin-1"), "Redis %s" % ctx.server)]
 
 
+_MYSQL_WIDTH = {1: 1, 2: 2, 13: 2, 3: 4, 9: 4, 4: 4, 5: 8, 8: 8, 6: 0}
+
+
+def _mysql_size(d, p):
+    return 4 + _le(d, p, 3)
+
+
+def _mysql_number(cur):
+    """A length-encoded integer."""
+    first = cur.num(1)
+    return first if first < 0xFB else cur.num({0xFC: 2, 0xFD: 3, 0xFE: 8}.get(first, 1 << 30))
+
+
+def _mysql_greeting(cur):
+    """The first packet of the server -> (version, capabilities)"""
+    cur.skip(1)
+    version = txt(cur.until_zero())
+    able = 0
+    if cur.left() >= 15:
+        cur.skip(13)
+        able = cur.num(2)
+        if cur.left() >= 5:
+            cur.skip(3)
+            able |= cur.num(2) << 16
+    return version, able
+
+
+def _mysql_login(cur):
+    """The login packet -> (user, database, capabilities)"""
+    able = cur.num(2)
+    if able & 0x200:
+        able |= cur.num(2) << 16
+        cur.skip(28)
+    else:
+        cur.skip(3)
+    user = txt(cur.until_zero())
+    base = ""
+    if able & 8:
+        try:
+            if able & 0x200000:
+                cur.skip(_mysql_number(cur))
+            elif able & 0x8000:
+                cur.skip(cur.num(1))
+            else:
+                cur.until_zero()
+            base = txt(bytes(cur.data[cur.p:cur.end][:256]).split(b"\x00")[0])
+        except IndexError:
+            pass
+    return user, base, able
+
+
+def _mysql_attributes(cur):
+    """Steps over the query attributes that may stand before a statement."""
+    count = _mysql_number(cur)
+    _mysql_number(cur)
+    if not count:
+        return
+    nulls = cur.raw((count + 7) // 8)
+    if cur.num(1) != 1:
+        return
+    kinds = []
+    for _ in range(count):
+        kinds.append(cur.num(2) & 0xFF)
+        cur.skip(_mysql_number(cur))
+    for n, kind in enumerate(kinds):
+        if nulls[n >> 3] >> (n & 7) & 1:
+            continue
+        cur.skip(_MYSQL_WIDTH[kind] if kind in _MYSQL_WIDTH else cur.num(1) if kind in (7, 10, 11, 12) else _mysql_number(cur))
+
+
+def _mysql_command(cur, say, attributes):
+    command = cur.num(1)
+    if command in (3, 0x16):
+        if command == 3 and attributes:
+            _mysql_attributes(cur)
+        _statement(say, cur.raw(min(cur.left(), MESSAGE)), "query" if command == 3 else "prepared")
+    elif command in (2, 5, 6, 0x11):
+        name = txt(cur.raw(min(cur.left(), 256)).split(b"\x00")[0])
+        said = {2: "use %s", 5: "create database %s", 6: "drop database %s", 0x11: "change user %s"}[command]
+        say.add("sql", said % name, "command")
+    elif command in (1, 7, 8, 9, 10, 12, 13, 0x12, 0x1E):
+        say.add("sql", {1: "quit", 7: "refresh", 8: "shutdown", 9: "statistics", 10: "list processes", 12: "kill process",
+                        13: "debug", 0x12: "send binary log", 0x1E: "send binary log"}[command], "command")
+
+
+def _mysql_error(cur):
+    cur.skip(1)
+    code = cur.num(2)
+    said = cur.raw(min(cur.left(), 1024))
+    return "error %d: %s" % (code, txt(said[6:] if said[:1] == b"#" else said))
+
+
 def mysql(t, ctx):
-    s, c = t.data[1], t.data[0]
-    version = txt(s[5:s.find(b"\x00", 5)]) if len(s) > 6 and s[4] == 10 else ""
-    user = ""
-    if len(c) > 37:
-        e = c.find(b"\x00", 36)
-        user = txt(c[36:e]) if e > 36 else ""
-    return [item("sql", "mysql %s" % (user or "?"), version, [["server", version], ["user", user]])] if version or user else []
+    """The user and the database, the statements and commands of the client, the errors that answer them."""
+    out = ctx.found = []
+    say = _Lines(out)
+    sides = (Side(t, 0), Side(t, 1))
+    told = []
+    for a, b in _framed(sides[0], 4, _mysql_size):
+        if sides[0].data[a + 3] == 0 or len(told) < 2:
+            told.append((sides[0].order(b), 0, a, b))
+    greeted = False
+    for a, b in _framed(sides[1], 4, _mysql_size):
+        if b - a > 6 and (sides[1].data[a + 4] == 0xFF or not greeted and sides[1].data[a + 4] == 10):
+            told.append((sides[1].order(b), 1, a, b))
+        greeted = True
+    version = user = base = ""
+    known = theirs = None
+    mine = 0
+    for _, who, a, b in _in_turn(told):
+        d = sides[who].data
+        cur = _Bytes(d, a + 4, b, "little")
+        try:
+            if who and d[a + 4] == 10:
+                version, theirs = _mysql_greeting(cur)
+            elif who:
+                say.add("sql", _mysql_error(cur), "error")
+            elif d[a + 3] == 0:
+                _mysql_command(cur, say, mine & (theirs if theirs is not None else mine) & 1 << 27)
+            elif known is None and d[a + 3] <= 2 and cur.left() > 32:
+                user, base, mine = _mysql_login(cur)
+                known = say.add("sql", "mysql %s" % (user or "?"), version,
+                                [["server", version], ["user", user], ["database", base]])
+                if mine & (theirs if theirs is not None else mine) & (0x20 | 1 << 26):
+                    out.append(item("note", "compressed MySQL session", "statements cannot be read"))
+                    break
+        except IndexError:
+            continue
+    if known is None and version:
+        out.insert(0, item("sql", "mysql ?", version, [["server", version]]))
+    return out
 
 
 _PG_ASKS_FIRST = (b"\x00\x00\x00\x08\x04\xd2\x16\x2f", b"\x00\x00\x00\x08\x04\xd2\x16\x30")
 
 
 def postgres(t, ctx):
-    """The startup message, behind a request for TLS or GSS that was turned down; a password sent in the clear."""
+    """The startup message, behind a request for TLS or GSS that was turned down; a password sent in the clear;
+    the statements and the errors that answer them."""
+    out = ctx.found = []
+    say = _Lines(out)
     c, s = t.data[0], t.data[1]
     p = 0
     while bytes(c[p:p + 8]) in _PG_ASKS_FIRST:
         p += 8
-    if len(c) < p + 9 or c[p + 4:p + 8] != b"\x00\x03\x00\x00":
-        return []
-    end = p + int.from_bytes(c[p:p + 4], "big")
-    part = bytes(c[p + 8:end]).split(b"\x00")
-    pairs = [[txt(part[i]), txt(part[i + 1])] for i in range(0, len(part) - 1, 2) if part[i]]
-    kv = dict((k, v) for k, v in pairs)
-    out = [item("sql", "postgres %s" % kv.get("user", "?"), kv.get("database", ""), pairs)]
-    told = _pg_messages(s, p >> 3)
-    asks = [body for kind, body in told if kind == b"R" and len(body) >= 4 and body[:4] != b"\x00\x00\x00\x00"]
-    where = "PostgreSQL %s" % ctx.server
-    for kind, body in _pg_messages(c, end):
-        if kind == b"p" and asks and not out[1:]:
-            out += _pg_login(kv.get("user"), body.rstrip(b"\x00"), asks[0], where)
+    answers = p >> 3
+    if len(c) >= p + 9 and c[p + 4:p + 8] == b"\x00\x03\x00\x00":
+        end = p + int.from_bytes(c[p:p + 4], "big")
+        part = bytes(c[p + 8:min(end, p + MESSAGE)]).split(b"\x00")
+        pairs = [[txt(part[i]), txt(part[i + 1])] for i in range(0, len(part) - 1, 2) if part[i]]
+        kv = dict((k, v) for k, v in pairs)
+        out.append(item("sql", "postgres %s" % kv.get("user", "?"), kv.get("database", ""), pairs))
+        told = _pg_messages(s, answers)
+        asks = [body for kind, body in told if kind == b"R" and len(body) >= 4 and body[:4] != b"\x00\x00\x00\x00"]
+        said = next((body for kind, body in _pg_messages(c, end) if kind == b"p"), None)
+        if said is not None and asks:
+            out += _pg_login(kv.get("user"), said.rstrip(b"\x00"), asks[0], "PostgreSQL %s" % ctx.server)
             if (b"R", b"\x00\x00\x00\x00") not in told and any(k == b"E" for k, _ in told):
                 refused(out, 1)
-        elif kind == b"Q" and len(out) < MAX_ITEMS:
-            out.append(item("sql", txt(body.rstrip(b"\x00"), 400, True), "query"))
+        p = end
+    elif t.opened or p:
+        return out
+    _pg_talk(t, (p, answers), say)
     return out
+
+
+def _pg_size(d, p):
+    n = int.from_bytes(d[p + 1:p + 5], "big")
+    return 1 + n if n >= 4 and (0x41 <= d[p] <= 0x7A or 0x31 <= d[p] <= 0x33) else 0
+
+
+def _pg_talk(t, starts, say):
+    """The statements of the client and the errors of the server from ``starts`` on."""
+    sides = (Side(t, 0), Side(t, 1))
+    told = []
+    for side, start, wanted in zip(sides, starts, (b"QPF", b"E")):
+        told += [(side.order(b), side.side, a, b) for a, b in _framed(side, 5, _pg_size, start) if side.data[a] in wanted]
+    for _, who, a, b in _in_turn(told):
+        d = sides[who].data
+        body = bytes(d[a + 5:min(b, a + 5 + MESSAGE)])
+        if who:
+            parts = {x[:1]: txt(x[1:]) for x in body.split(b"\x00", 40)[:40]}
+            if b"M" in parts:
+                say.add("sql", "error %s: %s" % (parts.get(b"C", "?"), parts[b"M"]), "error")
+        elif d[a] == 0x51:
+            _statement(say, body.rstrip(b"\x00"), "query")
+        elif d[a] == 0x50:
+            _statement(say, (body.split(b"\x00", 2) + [b""])[1], "prepared")
 
 
 def _pg_messages(data, p, limit=4000):
@@ -2766,6 +3356,1379 @@ def _pg_login(user, said, asked, where):
         return [item("login", "%s / MD5 hash" % (user or "?"), where,
                      [["user", user], ["salt", asked[4:8].hex()], ["hash", txt(said)]])]
     return []
+
+
+_TDS_CALLS = {1: "sp_cursor", 2: "sp_cursoropen", 3: "sp_cursorprepare", 4: "sp_cursorexecute", 5: "sp_cursorprepexec",
+              6: "sp_cursorunprepare", 7: "sp_cursorfetch", 8: "sp_cursoroption", 9: "sp_cursorclose", 10: "sp_executesql",
+              11: "sp_prepare", 12: "sp_execute", 13: "sp_prepexec", 14: "sp_prepexecrpc", 15: "sp_unprepare"}
+_TDS_STATEMENT = {2: 0, 3: 1, 5: 1, 10: 0, 11: 1, 13: 1}
+
+
+def _tds_size(d, p):
+    n = int.from_bytes(d[p + 2:p + 4], "big")
+    return n if n >= 8 and 1 <= d[p] <= 0x12 and d[p + 1] < 0x20 else 0
+
+
+def _tds_messages(side):
+    """(moment, side, type, body) of every message, its packets joined and cut at 64 KiB."""
+    out = []
+    body, kind = bytearray(), None
+    for a, b in _framed(side, 8, _tds_size):
+        if kind != side.data[a]:
+            body, kind = bytearray(), side.data[a]
+        if side.whole(a, b):
+            body += side.data[a + 8:min(b, a + 8 + max(0, MESSAGE - len(body)))]
+        if side.data[a + 1] & 1:
+            if kind != 7:
+                out.append((side.order(b), side.side, kind, bytes(body)))
+            kind = None
+    if kind is not None and body:
+        out.append((side.order(len(side.data)), side.side, kind, bytes(body)))
+    return out
+
+
+def _utf16(raw):
+    return bytes(raw[:len(raw) & ~1]).decode("utf-16-le", "replace")
+
+
+def _tds_body(body):
+    """A cursor on a request, behind the headers that newer versions put first."""
+    cur = _Bytes(body, 0, None, "little")
+    total = _le(body, 0, 4)
+    if 4 < total <= len(body) and 6 <= _le(body, 4, 4) <= total - 4:
+        cur.skip(total)
+    return cur
+
+
+def _tds_parameter(cur):
+    """The value of one parameter of a call if it is text, None if it is not."""
+    cur.skip(2 * cur.num(1) + 1)
+    kind = cur.num(1)
+    if kind in (0x26, 0x68, 0x6D, 0x6E, 0x6F):
+        cur.skip(1)
+        cur.skip(cur.num(1))
+        return None
+    if kind == 0x63:
+        cur.skip(9)
+        return _utf16(cur.raw(cur.num(4)))
+    if kind != 0xE7:
+        raise IndexError
+    most = cur.num(2)
+    cur.skip(5)
+    if most != 0xFFFF:
+        n = cur.num(2)
+        return "" if n == 0xFFFF else _utf16(cur.raw(n))
+    if cur.num(8) == (1 << 64) - 1:
+        return ""
+    parts = []
+    while cur.left() >= 4:
+        n = cur.num(4)
+        if not n:
+            break
+        parts.append(cur.raw(min(n, cur.left())))
+    return _utf16(b"".join(parts))
+
+
+def _tds_call(body, say):
+    """A remote procedure call: its name, and the statement where it carries one."""
+    cur = _tds_body(body)
+    n = cur.num(2)
+    number = cur.num(2) if n == 0xFFFF else 0
+    name = _TDS_CALLS.get(number, "procedure %d" % number) if n == 0xFFFF else _utf16(cur.raw(2 * n))
+    cur.skip(2)
+    place = _TDS_STATEMENT.get(next((k for k, v in _TDS_CALLS.items() if v == name.lower()), 0))
+    texts = []
+    try:
+        while cur.left() and (place is None or len(texts) <= place) and len(texts) < 20:
+            value = _tds_parameter(cur)
+            if value is not None:
+                texts.append(value)
+    except IndexError:
+        pass
+    if place is not None and len(texts) > place:
+        _statement(say, texts[place], name)
+    else:
+        say.add("sql", "exec %s %s" % (name, ", ".join("'%s'" % x for x in texts)), "call")
+
+
+def _tds_login(body, out, ctx):
+    """The login record -> whether numbers in answers are of the longer kind."""
+    def text(at):
+        start, n = _le(body, at, 2), _le(body, at + 2, 2)
+        return body[start:start + 2 * n]
+
+    if len(body) < 72:
+        return True
+    host, user, secret, program, server, base = (text(at) for at in (36, 40, 44, 48, 52, 68))
+    user, base = _utf16(user), _utf16(base)
+    out.append(item("sql", "mssql %s" % (user or "?"), base,
+                    [["user", user], ["database", base], ["client", _utf16(host)], ["program", _utf16(program)],
+                     ["server", _utf16(server)]]))
+    if user:
+        clear = bytes((c ^ 0xA5) >> 4 | (c ^ 0xA5) << 4 & 0xF0 for c in secret)
+        out.append(login(user, _utf16(clear), "MS SQL %s" % ctx.server))
+    return body[7] >= 0x72
+
+
+def _tds_errors(body, long):
+    """The error texts at the head of an answer, up to the first rows."""
+    out = []
+    cur = _Bytes(body, 0, None, "little")
+    try:
+        while cur.left():
+            token = cur.num(1)
+            if token in (0xFD, 0xFE, 0xFF):
+                cur.skip(12 if long else 8)
+            elif token == 0x79:
+                cur.skip(4)
+            elif token in (0xA9, 0xAA, 0xAB, 0xAD, 0xE3):
+                one = _Bytes(cur.raw(cur.num(2)), 0, None, "little")
+                if token == 0xAA:
+                    number = one.num(4)
+                    one.skip(2)
+                    out.append((number, _utf16(one.raw(2 * one.num(2)))))
+            else:
+                break
+    except IndexError:
+        pass
+    return out
+
+
+def mssql(t, ctx):
+    """The login, the statements and calls of the client, the errors that answer them."""
+    out = ctx.found = ntlm(t)
+    say = _Lines(out)
+    long = True
+    for _, who, kind, body in _in_turn(_tds_messages(Side(t, 0)) + _tds_messages(Side(t, 1))):
+        try:
+            if not who and kind == 1:
+                cur = _tds_body(body)
+                _statement(say, _utf16(cur.raw(cur.left())), "query")
+            elif not who and kind == 3:
+                _tds_call(body, say)
+            elif not who and kind == 0x10:
+                long = _tds_login(body, out, ctx)
+            elif who and kind == 4:
+                for number, said in _tds_errors(body, long):
+                    say.add("sql", "error %d: %s" % (number, said), "error")
+                    if number == 18456:
+                        refused(out, 0)
+        except IndexError:
+            continue
+    return out
+
+
+_RPC_NAMES = {
+    "e1af8308-5d1f-11c9-91a4-08002b14a0fa": "epm", "367abb81-9844-35f1-ad32-98f038001003": "svcctl",
+    "1ff70682-0a51-30e8-076d-740be8cee98b": "atsvc", "86d35949-83c9-4044-b424-db363231fd0c": "taskscheduler",
+    "12345778-1234-abcd-ef00-0123456789ac": "samr", "12345778-1234-abcd-ef00-0123456789ab": "lsarpc",
+    "3919286a-b10c-11d0-9ba8-00c04fd92ef5": "dssetup", "e3514235-4b06-11d1-ab04-00c04fc2dcd2": "drsuapi",
+    "4b324fc8-1670-01d3-1278-5a47bf6ee188": "srvsvc", "6bffd098-a112-3610-9833-46c3f87e345a": "wkssvc",
+    "338cd001-2244-31f1-aaaa-900038001003": "winreg", "12345678-1234-abcd-ef00-01234567cffb": "netlogon",
+    "12345678-1234-abcd-ef00-0123456789ab": "spoolss", "76f03f96-cdfd-44fc-a22c-64950a001209": "winspool",
+    "82273fdc-e32a-18c3-3f78-827929dc23ea": "eventlog", "c681d488-d850-11d0-8c52-00c04fd90f7e": "efsrpc",
+    "df1941c5-fe89-4e79-bf10-463657acf44d": "efsrpc", "6bffd098-a112-3610-9833-012892020162": "browser",
+    "4fc742e0-4a10-11cf-8273-00aa004ae673": "netdfs", "50abc2a4-574d-40b3-9d66-ee4fd5fba076": "dnsserver",
+    "894de0c0-0d55-11d3-a322-00c04fa321a1": "initshutdown", "a8e0653c-2744-4389-a61d-7373df8b2292": "fsrvp",
+    "5a7b91f8-ff00-11d0-a9b2-00c04fb6e6fc": "messenger", "8d9f4e40-a03d-11ce-8f69-08003e30051b": "pnp",
+    "afa8bd80-7d8a-11c9-bef4-08002b102989": "mgmt", "99fcfec4-5260-101b-bbcb-00aa0021347a": "IOXIDResolver",
+    "4d9f4ab8-7d1c-11cf-861e-0020af6e7c57": "IActivation", "000001a0-0000-0000-c000-000000000046": "ISystemActivator",
+    "00000131-0000-0000-c000-000000000046": "IRemUnknown", "00000143-0000-0000-c000-000000000046": "IRemUnknown2",
+    "00020400-0000-0000-c000-000000000046": "IDispatch", "9556dc99-828c-11cf-a37e-00aa003240c7": "IWbemServices",
+    "f309ad18-d86a-11d0-a075-00c04fb68820": "IWbemLevel1Login", "d4781cd6-e5d3-44df-ad94-930efe48a887": "IWbemLoginClientID",
+    "f5cc5a18-4264-101a-8c59-08002b2f8426": "nspi", "1544f5e0-613c-11d1-93df-00c04fd7bd09": "rfr",
+    "a4f1db00-ca47-1067-b31f-00dd010662da": "mapi", "f5cc59b4-4264-101a-8c59-08002b2f8426": "frsrpc",
+    "897e2e5f-93f3-4376-9c9c-fd2277495c27": "frstrans", "b97db8b2-4c63-11cf-bff6-08002be23f2f": "clusapi",
+    "ccd8c074-d0e5-4a40-92b4-d074faa6ba28": "witness", "3dde7c30-165d-11d1-ab8f-00805f14db40": "backupkey",
+    "2f5f6520-ca46-1067-b319-00dd010662da": "tapi", "91ae6020-9e3c-11cf-8d7c-00aa00c091be": "icertpassage"}
+_RPC_NDR64 = "71710533-beba-4937-8319-b5dbef9ccc36"
+_RPC_FAULTS = {0x5: "access denied", 0x1C010002: "no such operation", 0x1C010003: "no such interface",
+               0x1C00001A: "context mismatch", 0x6F7: "bad data"}
+_RPC_OPS = {name: ops.split() for name, ops in {
+    "svcctl": (
+        "CloseServiceHandle ControlService DeleteService LockServiceDatabase QueryServiceObjectSecurity "
+        "SetServiceObjectSecurity QueryServiceStatus SetServiceStatus UnlockServiceDatabase "
+        "NotifyBootConfigStatus SCSetServiceBitsW ChangeServiceConfigW CreateServiceW EnumDependentServicesW "
+        "EnumServicesStatusW OpenSCManagerW OpenServiceW QueryServiceConfigW QueryServiceLockStatusW "
+        "StartServiceW GetServiceDisplayNameW GetServiceKeyNameW SCSetServiceBitsA ChangeServiceConfigA "
+        "CreateServiceA EnumDependentServicesA EnumServicesStatusA OpenSCManagerA OpenServiceA "
+        "QueryServiceConfigA QueryServiceLockStatusA StartServiceA GetServiceDisplayNameA GetServiceKeyNameA "
+        "GetCurrentGroupStateW EnumServiceGroupW ChangeServiceConfig2A ChangeServiceConfig2W "
+        "QueryServiceConfig2A QueryServiceConfig2W QueryServiceStatusEx EnumServicesStatusExA "
+        "EnumServicesStatusExW ScBroadcastServiceControlMessage CreateServiceWOW64A CreateServiceWOW64W "
+        "ScQueryServiceTagInfo NotifyServiceStatusChange GetNotifyResults CloseNotifyHandle ControlServiceExA "
+        "ControlServiceExW ScSendPnPMessage ScValidatePnPService ScOpenServiceStatusHandle "
+        "ScQueryServiceConfig QueryServiceConfigEx ScRegisterPreshutdownRestart ScReparseServiceDatabase "
+        "QueryUserServiceName CreateWowService"),
+    "atsvc": (
+        "JobAdd JobDel JobEnum JobGetInfo"),
+    "samr": (
+        "Connect Close SetSecurity QuerySecurity Shutdown LookupDomain EnumDomains OpenDomain QueryDomainInfo "
+        "SetDomainInfo CreateDomainGroup EnumDomainGroups CreateUser EnumDomainUsers CreateDomAlias "
+        "EnumDomainAliases GetAliasMembership LookupNames LookupRids OpenGroup QueryGroupInfo SetGroupInfo "
+        "AddGroupMember DeleteDomainGroup DeleteGroupMember QueryGroupMember SetMemberAttributesOfGroup "
+        "OpenAlias QueryAliasInfo SetAliasInfo DeleteDomAlias AddAliasMember DeleteAliasMember "
+        "GetMembersInAlias OpenUser DeleteUser QueryUserInfo SetUserInfo ChangePasswordUser GetGroupsForUser "
+        "QueryDisplayInfo GetDisplayEnumerationIndex TestPrivateFunctionsDomain TestPrivateFunctionsUser "
+        "GetUserPwInfo RemoveMemberFromForeignDomain QueryDomainInfo2 QueryUserInfo2 QueryDisplayInfo2 "
+        "GetDisplayEnumerationIndex2 CreateUser2 QueryDisplayInfo3 AddMultipleMembersToAlias "
+        "RemoveMultipleMembersFromAlias OemChangePasswordUser2 ChangePasswordUser2 GetDomPwInfo Connect2 "
+        "SetUserInfo2 SetBootKeyInformation GetBootKeyInformation Connect3 Connect4 ChangePasswordUser3 "
+        "Connect5 RidToSid SetDsrmPassword ValidatePassword"),
+    "lsarpc": (
+        "Close Delete EnumPrivs QuerySecurity SetSecObj ChangePassword OpenPolicy QueryInfoPolicy "
+        "SetInfoPolicy ClearAuditLog CreateAccount EnumAccounts CreateTrustedDomain EnumTrustDom LookupNames "
+        "LookupSids CreateSecret OpenAccount EnumPrivsAccount AddPrivilegesToAccount "
+        "RemovePrivilegesFromAccount GetQuotasForAccount SetQuotasForAccount GetSystemAccessAccount "
+        "SetSystemAccessAccount OpenTrustedDomain QueryTrustedDomainInfo SetInformationTrustedDomain "
+        "OpenSecret SetSecret QuerySecret LookupPrivValue LookupPrivName LookupPrivDisplayName DeleteObject "
+        "EnumAccountsWithUserRight EnumAccountRights AddAccountRights RemoveAccountRights "
+        "QueryTrustedDomainInfoBySid SetTrustedDomainInfo DeleteTrustedDomain StorePrivateData "
+        "RetrievePrivateData OpenPolicy2 GetUserName QueryInfoPolicy2 SetInfoPolicy2 "
+        "QueryTrustedDomainInfoByName SetTrustedDomainInfoByName EnumTrustedDomainsEx CreateTrustedDomainEx "
+        "CloseTrustedDomainEx QueryDomainInformationPolicy SetDomainInformationPolicy OpenTrustedDomainByName "
+        "TestCall LookupSids2 LookupNames2 CreateTrustedDomainEx2 - - - - - - - - LookupNames3 - - - - "
+        "QueryForestTrustInformation SetForestTrustInformation - LookupSids3 LookupNames4"),
+    "srvsvc": (
+        "NetCharDevEnum NetCharDevGetInfo NetCharDevControl NetCharDevQEnum NetCharDevQGetInfo "
+        "NetCharDevQSetInfo NetCharDevQPurge NetCharDevQPurgeSelf NetConnEnum NetFileEnum NetFileGetInfo "
+        "NetFileClose NetSessEnum NetSessDel NetShareAdd NetShareEnumAll NetShareGetInfo NetShareSetInfo "
+        "NetShareDel NetShareDelSticky NetShareCheck NetSrvGetInfo NetSrvSetInfo NetDiskEnum "
+        "NetServerStatisticsGet NetTransportAdd NetTransportEnum NetTransportDel NetRemoteTOD "
+        "NetSetServiceBits NetPathType NetPathCanonicalize NetPathCompare NetNameValidate "
+        "NETRPRNAMECANONICALIZE NetPRNameCompare NetShareEnum"),
+    "wkssvc": (
+        "NetWkstaGetInfo NetWkstaSetInfo NetWkstaEnumUsers NetrWkstaUserGetInfo NetrWkstaUserSetInfo "
+        "NetWkstaTransportEnum NetrWkstaTransportAdd NetrWkstaTransportDel NetrUseAdd NetrUseGetInfo "
+        "NetrUseDel NetrUseEnum NetrMessageBufferSend NetrWorkstationStatisticsGet NetrLogonDomainNameAdd "
+        "NetrLogonDomainNameDel NetrJoinDomain NetrUnjoinDomain NetrRenameMachineInDomain NetrValidateName "
+        "NetrGetJoinInformation NetrGetJoinableOus NetrJoinDomain2 NetrUnjoinDomain2 "
+        "NetrRenameMachineInDomain2 NetrValidateName2 NetrGetJoinableOus2 NetrAddAlternateComputerName "
+        "NetrRemoveAlternateComputerName NetrSetPrimaryComputername NetrEnumerateComputerNames"),
+    "winreg": (
+        "OpenHKCR OpenHKCU OpenHKLM OpenHKPD OpenHKU CloseKey CreateKey DeleteKey DeleteValue EnumKey "
+        "EnumValue FlushKey GetKeySecurity LoadKey NotifyChangeKeyValue OpenKey QueryInfoKey QueryValue "
+        "ReplaceKey RestoreKey SaveKey SetKeySecurity SetValue UnLoadKey InitiateSystemShutdown "
+        "AbortSystemShutdown GetVersion OpenHKCC OpenHKDD QueryMultipleValues InitiateSystemShutdownEx "
+        "SaveKeyEx OpenHKPT OpenHKPN QueryMultipleValues2 DeleteKeyEx"),
+    "epm": (
+        "Insert Delete Lookup Map LookupHandleFree InqObject MgmtDelete"),
+    "netlogon": (
+        "NetrLogonUasLogon NetrLogonUasLogoff NetrLogonSamLogon NetrLogonSamLogoff NetrServerReqChallenge "
+        "NetrServerAuthenticate NetrServerPasswordSet NetrDatabaseDeltas NetrDatabaseSync NetrAccountDeltas "
+        "NetrAccountSync NetrGetDCName NetrLogonControl NetrGetAnyDCName NetrLogonControl2 "
+        "NetrServerAuthenticate2 NetrDatabaseSync2 NetrDatabaseRedo NetrLogonControl2Ex "
+        "NetrEnumerateTrustedDomains DsrGetDcName NetrLogonGetCapabilities NetrLogonSetServiceBits "
+        "NetrLogonGetTrustRid NetrLogonComputeServerDigest NetrLogonComputeClientDigest "
+        "NetrServerAuthenticate3 DsrGetDcNameEx DsrGetSiteName NetrLogonGetDomainInfo NetrServerPasswordSet2 "
+        "NetrServerPasswordGet NetrLogonSendToSam DsrAddressToSiteNamesW DsrGetDcNameEx2 "
+        "NetrLogonGetTimeServiceParentDomain NetrEnumerateTrustedDomainsEx DsrAddressToSiteNamesExW "
+        "DsrGetDcSiteCoverageW NetrLogonSamLogonEx DsrEnumerateDomainTrusts DsrDeregisterDnsHostRecords "
+        "NetrServerTrustPasswordsGet DsrGetForestTrustInformation NetrGetForestTrustInformation "
+        "NetrLogonSamLogonWithFlags NetrServerGetTrustInfo"),
+    "efsrpc": (
+        "EfsRpcOpenFileRaw EfsRpcReadFileRaw EfsRpcWriteFileRaw EfsRpcCloseRaw EfsRpcEncryptFileSrv "
+        "EfsRpcDecryptFileSrv EfsRpcQueryUsersOnFile EfsRpcQueryRecoveryAgents EfsRpcRemoveUsersFromFile "
+        "EfsRpcAddUsersToFile EfsRpcSetFileEncryptionKey EfsRpcNotSupported EfsRpcFileKeyInfo "
+        "EfsRpcDuplicateEncryptionInfoFile"),
+    "spoolss": (
+        "EnumPrinters OpenPrinter SetJob GetJob EnumJobs AddPrinter DeletePrinter SetPrinter GetPrinter "
+        "AddPrinterDriver EnumPrinterDrivers GetPrinterDriver GetPrinterDriverDirectory DeletePrinterDriver "
+        "AddPrintProcessor EnumPrintProcessor GetPrintProcessorDirectory StartDocPrinter StartPagePrinter "
+        "WritePrinter EndPagePrinter AbortPrinter ReadPrinter EndDocPrinter AddJob ScheduleJob GetPrinterData "
+        "SetPrinterData WaitForPrinterChange ClosePrinter AddForm DeleteForm GetForm SetForm EnumForms "
+        "EnumPorts EnumMonitors AddPort ConfigurePort DeletePort CreatePrinterIC PlayDiscriptOnPrinterIC "
+        "DeletePrinterIC AddPrinterConnection DeletePrinterConnection PrinterMessageBox AddMonitor "
+        "DeleteMonitor DeletePrintProcessor AddPrintProvider DeletePrintProvider EnumPrintProcDataTypes "
+        "ResetPrinter GetPrinterDriver2 FindFirstPrinterChangeNotification FindNextPrinterChangeNotification "
+        "FCPN RouterFindFirstPrinterNotificationOld ReplyOpenPrinter RouterReplyPrinter ReplyClosePrinter "
+        "AddPortEx RemoteFindFirstPrinterChangeNotification SpoolerInit ResetPrinterEx RFFPCNEX RRPCN "
+        "RFNPCNEX - OpenPrinterEx AddPrinterEx - EnumPrinterData DeletePrinterData - - - SetPrinterDataEx "
+        "GetPrinterDataEx EnumPrinterDataEx EnumPrinterKey DeletePrinterDataEx - - DeletePrinterDriverEx - - "
+        "- - AddPrinterDriverEx"),
+    "initshutdown": (
+        "Init Abort InitEx"),
+    "eventlog": (
+        "ClearEventLogW BackupEventLogW CloseEventLog DeregisterEventSource GetNumRecords GetOldestRecord "
+        "ChangeNotify OpenEventLogW RegisterEventSourceW OpenBackupEventLogW ReadEventLogW ReportEventW "
+        "ClearEventLogA BackupEventLogA OpenEventLogA RegisterEventSourceA OpenBackupEventLogA ReadEventLogA "
+        "ReportEventA RegisterClusterSvc DeregisterClusterSvc WriteClusterEvents GetLogInformation"),
+    "drsuapi": (
+        "Bind Unbind ReplicaSync GetNCChanges UpdateRefs ReplicaAdd ReplicaDel ReplicaModify VerifyNames "
+        "GetMemberships InterDomainMove GetNT4ChangeLog CrackNames WriteSPN RemoveDsServer RemoveDsDomain "
+        "DomainControllerInfo AddEntry ExecuteKCC GetReplInfo AddSidHistory GetMemberships2 "
+        "ReplicaVerifyObjects GetObjectExistence QuerySitesByCost"),
+    "taskscheduler": (
+        "HighestVersion RegisterTask RetrieveTask CreateFolder SetSecurity GetSecurity EnumFolders EnumTasks "
+        "EnumInstances GetInstanceInfo StopInstance Stop Run Delete Rename"),
+    "IActivation": "RemoteActivation",
+    "ISystemActivator": "- - - RemoteGetClassObject RemoteCreateInstance",
+    "IWbemServices": (
+        "- - - OpenNamespace CancelAsyncCall QueryObjectSink GetObject GetObjectAsync PutClass PutClassAsync "
+        "DeleteClass DeleteClassAsync CreateClassEnum CreateClassEnumAsync PutInstance PutInstanceAsync "
+        "DeleteInstance DeleteInstanceAsync CreateInstanceEnum CreateInstanceEnumAsync ExecQuery ExecQueryAsync "
+        "ExecNotificationQuery ExecNotificationQueryAsync ExecMethod ExecMethodAsync"),
+}.items()}
+RPC_STUB = 1 << 14
+RPC_LOOK = 4 << 20
+PIPE_ROOM = 16 << 20
+
+
+def _uuid(raw):
+    """A UUID as it is written; ``raw`` has its first three parts little-endian."""
+    return "%s-%s-%s-%s-%s" % (raw[3::-1].hex(), raw[5:3:-1].hex(), raw[7:5:-1].hex(), raw[8:10].hex(), raw[10:16].hex())
+
+
+def _rpc_uuid(cur):
+    raw = cur.raw(16)
+    return _uuid(raw) if cur.order == "little" else _uuid(raw[3::-1] + raw[5:3:-1] + raw[7:5:-1] + raw[8:])
+
+
+def _rpc_order(d, at):
+    return "little" if d[at] & 0x10 else "big"
+
+
+def _rpc_size(d, p):
+    if d[p] != 5 or d[p + 1] > 1 or d[p + 2] > 19 or d[p + 4] & 0xEF:
+        return 0
+    return int.from_bytes(d[p + 8:p + 10], _rpc_order(d, p + 4))
+
+
+def _rpc_texts(stub, order, step=4):
+    """The wide strings of a request, each found by the three counts that stand before it."""
+    out = []
+    p = 0
+    while p + 3 * step < len(stub) and len(out) < 32:
+        most, offset, n = (int.from_bytes(stub[p + k * step:p + (k + 1) * step], order) for k in range(3))
+        start = p + 3 * step
+        if 2 <= n <= most < 1 << 20 and (offset == 0 or offset == 2 * n == 2 * most) and start + 2 * n <= len(stub):
+            said = stub[start:start + 2 * n].decode("utf-16-le" if order == "little" else "utf-16-be", "replace").rstrip("\x00")
+            if said and all(c.isprintable() and c != "\ufffd" or c in "\r\n\t" for c in said):
+                out.append(said)
+                p = start + 2 * n + (-2 * n) % step
+                continue
+        p += step
+    return out
+
+
+def _rpc_answers(side):
+    """{call id: what a bind or a request was told}: the results of a bind, 'refused', or the text of a fault."""
+    d = side.data
+    out = {}
+    for a, b in _framed(side, 16, _rpc_size):
+        kind = d[a + 2]
+        if kind not in (3, 12, 13, 15):
+            continue
+        cur = _Bytes(d, a + 12, b, _rpc_order(d, a + 4))
+        try:
+            call = cur.num(4)
+            if kind == 13:
+                out[call] = "refused"
+            elif kind == 3:
+                cur.skip(8)
+                code = cur.num(4)
+                out[call] = _RPC_FAULTS.get(code, "fault 0x%08x" % code)
+            else:
+                cur.skip(8)
+                cur.skip(cur.num(2))
+                cur.skip((a - cur.p) % 4)
+                count = cur.num(1)
+                cur.skip(3)
+                results = []
+                for _ in range(count):
+                    results.append(cur.num(2))
+                    cur.skip(22)
+                out[call] = results
+        except IndexError:
+            continue
+    return out
+
+
+def _rpc_bind(cur, answer, contexts, say):
+    """The interfaces a bind asks for; ``contexts`` learns what each number stands for."""
+    cur.skip(8)
+    count = cur.num(1)
+    cur.skip(3)
+    asked = {}
+    for n in range(count):
+        ident, ways = cur.num(2), cur.num(1)
+        cur.skip(1)
+        name, version = _rpc_uuid(cur), cur.num(4)
+        syntaxes = [(_rpc_uuid(cur), cur.num(4))[0] for _ in range(ways)]
+        taken = answer is None or answer != "refused" and (n >= len(answer) or answer[n] == 0)
+        asked[name] = (version, asked.get(name, (0, False))[1] or taken)
+        contexts[ident] = (name, 8 if _RPC_NDR64 in syntaxes[:1] else 4)
+    for name, (version, taken) in asked.items():
+        say.add("rpc", _RPC_NAMES.get(name, name), "bind" if taken else "bind refused",
+                [["interface", name], ["version", "%d.%d" % (version & 0xFFFF, version >> 16)]])
+
+
+def _rpc_ask(name, op, stub, order, step, sealed, fault, say):
+    """One line for a request: the operation by name, with the texts it carries."""
+    short = _RPC_NAMES.get(name, name)
+    names = _RPC_OPS.get(short, ())
+    said = names[op] if op < len(names) and names[op] != "-" else "operation %d" % op
+    texts = [] if sealed else _rpc_texts(stub, order, step)
+    if short == "epm" and op == 3 and not sealed:
+        at = stub.find(b"\x13\x00\x0d")
+        wanted = _uuid(stub[at + 3:at + 19]) if 0 <= at <= len(stub) - 19 else ""
+        texts = [_RPC_NAMES.get(wanted, wanted)] if wanted else []
+    info = " ".join(texts) or ("encrypted" if sealed else "")
+    say.add("rpc", "%s %s" % (short, said), "%s, %s" % (info, fault) if info and fault else info or fault,
+            [["interface", name], ["operation", str(op)], ["texts", "\n".join(texts)], ["answer", fault]])
+
+
+def _rpc_talk(t, say):
+    """The binds and the requests of either end of a connection or a pipe."""
+    sides = (Side(t, 0), Side(t, 1))
+    for side, other in (sides, sides[::-1]):
+        d = side.data
+        contexts = {}
+        answers = None
+        look = RPC_LOOK
+        for a, b in _framed(side, 16, _rpc_size):
+            kind, flags = d[a + 2], d[a + 3]
+            if kind not in (0, 11, 14) or not flags & 1:
+                continue
+            if answers is None:
+                answers = _rpc_answers(other)
+            cur = _Bytes(d, a + 10, b, _rpc_order(d, a + 4))
+            try:
+                auth, answer = cur.num(2), answers.get(cur.num(4))
+                if kind:
+                    _rpc_bind(cur, answer if isinstance(answer, (list, str)) else None, contexts, say)
+                    continue
+                cur.skip(4)
+                name, step = contexts.get(cur.num(2), ("unknown interface", 4))
+                op = cur.num(2)
+                if flags & 0x80:
+                    cur.skip(16)
+                tail = b - auth - 8 if auth and b - auth - 8 >= cur.p else b
+                sealed = tail < b and d[tail + 1] == 6
+                stub = bytes(d[cur.p:min(tail, cur.p + min(look, RPC_STUB))])
+                look -= len(stub)
+                _rpc_ask(name, op, stub, cur.order, step, sealed,
+                         answer if isinstance(answer, str) else "", say)
+            except IndexError:
+                continue
+
+
+def _rpc_datagrams(t, say):
+    """The requests of the connectionless kind, each of which names its interface."""
+    look = RPC_LOOK
+    for _, chunk in t.chunks:
+        b = bytes(chunk)
+        if len(b) < 80 or b[0] != 4 or b[1] != 0 or int.from_bytes(b[76:78], _rpc_order(b, 4)):
+            continue
+        cur = _Bytes(b, 24, None, _rpc_order(b, 4))
+        name = _rpc_uuid(cur)
+        cur.skip(28)
+        stub = b[80:80 + min(look, RPC_STUB)]
+        look -= len(stub)
+        _rpc_ask(name, cur.num(2), stub, cur.order, 4, b[78] > 0, "", say)
+
+
+def dcerpc(t, ctx):
+    """NTLM logins, the interfaces that are bound and the operations that are asked for."""
+    out = ctx.found = ntlm(t)
+    say = _Lines(out)
+    if t.tcp:
+        _rpc_talk(t, say)
+    else:
+        _rpc_datagrams(t, say)
+    return out
+
+
+def _smb2_pipe_parts(d, h, b, asked):
+    """(handle, start, end) of what an SMB2 message carries to or from a handle, for every command in it."""
+    while h + 64 <= b and d[h:h + 4] == b"\xfeSMB":
+        cmd, flags, nxt, mid = _le(d, h + 12, 2), _le(d, h + 16, 4), _le(d, h + 20, 4), _le(d, h + 24, 8)
+        end = h + nxt if 64 <= nxt <= b - h else b
+        body = h + 64
+        if body + 48 <= end and cmd == 11 and _le(d, body + 4, 4) == 0x11C017:
+            at = body + (32 if flags & 1 else 24)
+            yield bytes(d[body + 8:body + 24]), h + _le(d, at, 4), min(end, h + _le(d, at, 4) + _le(d, at + 4, 4))
+        elif cmd == 9 and not flags & 1 and body + 32 <= end:
+            at = h + _le(d, body + 2, 2)
+            yield bytes(d[body + 16:body + 32]), at, min(end, at + _le(d, body + 4, 4))
+        elif cmd == 8 and not flags & 1 and body + 32 <= end:
+            asked[mid] = bytes(d[body + 16:body + 32])
+        elif cmd == 8 and body + 16 <= end and mid in asked:
+            if _le(d, h + 8, 4) != 0x103:
+                at = h + d[body + 2]
+                yield asked.pop(mid), at, min(end, at + _le(d, body + 4, 4))
+        if not 64 <= nxt <= b - h:
+            return
+        h += nxt
+
+
+def _smb1_pipe_parts(d, h, b, asked):
+    """The same of an SMB1 message: writes, reads and transactions on a pipe."""
+    key = (_le(d, h + 26, 2), _le(d, h + 30, 2))
+    answer = d[h + 9] & 0x80
+    for cmd, w, wc, _, _ in _smb1_blocks(d, h, b):
+        if cmd == 0x2F and not answer and wc >= 12:
+            at = h + _le(d, w + 22, 2)
+            yield _le(d, w + 4, 2), at, min(b, at + _le(d, w + 20, 2))
+        elif cmd == 0x2E and not answer and wc >= 3:
+            asked[key] = _le(d, w + 4, 2)
+        elif cmd == 0x25 and not answer and wc >= 16 and _le(d, w + 28, 2) == 0x26:
+            asked[key] = _le(d, w + 30, 2)
+            at = h + _le(d, w + 24, 2)
+            yield asked[key], at, min(b, at + _le(d, w + 22, 2))
+        elif cmd == 0x2E and answer and wc >= 12 and key in asked:
+            at = h + _le(d, w + 12, 2)
+            yield asked.pop(key), at, min(b, at + _le(d, w + 10, 2))
+        elif cmd == 0x25 and answer and wc >= 10 and key in asked:
+            at = h + _le(d, w + 14, 2)
+            yield asked.pop(key), at, min(b, at + _le(d, w + 12, 2))
+
+
+def _smb_pipes(sides):
+    """The talk on every handle of an SMB session that begins as DCE/RPC does."""
+    pipes, asked = {}, {}
+    room = PIPE_ROOM
+    told = [(side.order(b), side.side, a, b) for side in sides for a, b in smb_frames(side) if side.data[a] in (0xFE, 0xFF)]
+    for _, who, a, b in _in_turn(told):
+        d = sides[who].data
+        parts = _smb2_pipe_parts if d[a] == 0xFE else _smb1_pipe_parts
+        for key, start, end in parts(d, a, b, asked) if b - a >= 35 else ():
+            if key not in pipes:
+                pipes[key] = Talk() if start + 16 <= end and _rpc_size(d, start) >= 16 else None
+            pipe = pipes[key]
+            if pipe is None or start >= end or end - start > room or not sides[who].whole(start, end):
+                continue
+            room -= end - start
+            pipe.chunks.append([who, bytearray(d[start:end])])
+    return [pipe for pipe in pipes.values() if pipe is not None]
+
+
+_SUNRPC = {100000: "portmap", 100001: "rstat", 100002: "rusers", 100003: "nfs", 100004: "ypserv", 100005: "mount",
+           100007: "ypbind", 100009: "yppasswd", 100011: "rquota", 100021: "nlm", 100024: "status", 100227: "nfsacl",
+           100232: "sadmind", 100068: "cmsd", 100083: "ttdbserver", 1073741824: "nfs callback"}
+_NFS_ERRORS = {1: "not permitted", 2: "no such file", 5: "input or output error", 13: "access denied", 17: "exists already",
+               20: "no directory", 21: "is a directory", 27: "too large", 28: "no space left", 30: "read-only", 63: "name too long",
+               66: "not empty", 69: "over quota", 70: "stale handle"}
+_NFS3 = {3: "lookup", 6: "read", 7: "write", 8: "create", 9: "make directory", 10: "symbolic link", 11: "make node",
+         12: "remove", 13: "remove directory", 14: "rename", 15: "link"}
+_NFS2 = {4: "lookup", 6: "read", 8: "write", 9: "create", 10: "remove", 11: "rename", 12: "link", 13: "symbolic link",
+         14: "make directory", 15: "remove directory"}
+_NFS_MAKES = frozenset(("lookup", "create", "make directory", "symbolic link", "make node"))
+_NFS4_ASKS = {3: 4, 4: 20, 5: 12, 7: 8, 8: 16, 10: 0, 16: 0, 19: 4, 20: 20, 21: 28, 23: 0, 24: 0, 27: 0, 30: 8, 31: 0, 32: 0,
+              52: 4, 53: 32}
+_NFS4_ANSWERS = {3: 8, 4: 16, 5: 8, 7: 0, 8: 0, 11: 20, 15: 0, 16: 0, 17: 0, 19: 0, 20: 16, 21: 16, 22: 0, 23: 0, 24: 0,
+                 28: 20, 29: 40, 30: 0, 31: 0, 32: 0, 37: 0, 38: 16, 53: 36}
+_NFS4_NAMED = {11: "link", 15: "lookup", 28: "remove", 29: "rename", 33: "security of"}
+RPC_RECORD = 1 << 25
+NFS_HANDLES = 50000
+NFS_PATH = 1024
+
+
+def _joined(folder, name):
+    return "%s/%s" % (folder.rstrip("/"), name) if folder and len(folder) < NFS_PATH else name
+
+
+def _opaque(cur, most=RPC_RECORD):
+    """(start, end) of a counted run of bytes, its padding passed over."""
+    n = cur.num(4)
+    if n > most:
+        raise IndexError
+    at = cur.skip(n)
+    cur.skip(min(cur.left(), -n % 4))
+    return at, at + n
+
+
+def _xdr_text(cur, most=NFS_PATH):
+    a, b = _opaque(cur, most)
+    return bytes(cur.data[a:b]).decode("utf-8", "replace")
+
+
+def _handle(cur, version):
+    if version == 2:
+        return cur.raw(32)
+    a, b = _opaque(cur, 128)
+    return bytes(cur.data[a:b])
+
+
+def _record_size(d, p):
+    n = int.from_bytes(d[p:p + 4], "big") & 0x7FFFFFFF
+    return 4 + n if 0 < n <= RPC_RECORD else 0
+
+
+def _rpc_records(t, side):
+    """(moment, side, bytes, start, end, side again if the bytes are its own) of every message of ONC RPC."""
+    if not t.tcp:
+        start = 0
+        for end in side.ends:
+            yield side.order(end), side.side, side.data, start, end, side
+            start = end
+        return
+    parts = []
+    for a, b in _framed(side, 4, _record_size):
+        parts.append((a + 4, b))
+        if not side.data[a] & 0x80:
+            continue
+        if len(parts) == 1:
+            yield side.order(b), side.side, side.data, a + 4, b, side
+        elif all(side.whole(x, y) for x, y in parts):
+            joined = b"".join(side.data[x:y] for x, y in parts)
+            yield side.order(b), side.side, joined, 0, len(joined), None
+        parts = []
+
+
+class _Nfs:
+    """What a session told about files: the names of handles, the pieces read and written."""
+
+    def __init__(self, say):
+        self.say = say
+        self.names = {}
+        self.files = {}
+
+    def below(self, folder, name):
+        """The path of ``name`` in the folder with this handle, as far as it is known."""
+        return _joined(self.names.get(folder, ""), name)
+
+    def learn(self, handle, path):
+        if path and (handle in self.names or len(self.names) < NFS_HANDLES):
+            self.names[handle] = path
+
+    def file(self, handle, path=""):
+        return self.files.setdefault(handle, {"path": path, "size": None, "read": [], "written": []})
+
+    def take(self, f, way, at, source):
+        """Keeps the bytes of ``source`` (data, start, end, side) as the piece at ``at``."""
+        data, a, b, side = source
+        for x, y in side.real(a, b) if side else [(a, b)]:
+            f[way].append((at + x - a, bytes(data[x:y])))
+
+    def note(self, what, path, status=None):
+        if path:
+            self.say.add("nfs", path, what if not status else "%s, %s" % (what, _NFS_ERRORS.get(status, "error %d" % status)))
+
+    def list_files(self, ctx):
+        for handle, f in self.files.items():
+            path = f["path"] or self.names.get(handle, "") or "handle-%s" % handle.hex()[-16:]
+            for way, label in (("read", "download"), ("written", "upload")):
+                if not f[way] or len(self.say.out) >= MAX_ITEMS:
+                    continue
+                data, holes, cut = ctx.assemble(f[way])
+                known = f["size"] if way == "read" else None
+                if known is not None and known > len(data):
+                    holes = holes + [(len(data), known)]
+                self.say.out.append(file_item(path, data, label, [
+                    ["path", path], ["direction", "read from the server" if way == "read" else "written to the server"],
+                    ["size on the server", str(known) if known else ""], ["bytes seen", str(covered(f[way]))],
+                    ["complete", "no" if holes or cut else ""], ["missing", holes_text(holes)]]))
+
+
+def _nfs_ask(nfs, version, proc, cur, side):
+    """A call of version 2 or 3 -> what its answer needs: (what, path, handle, offset, source)"""
+    what = (_NFS2 if version == 2 else _NFS3).get(proc)
+    if what is None:
+        return None
+    handle = _handle(cur, version)
+    if what in ("read", "write"):
+        if version == 2 and what == "write":
+            cur.skip(4)
+        at = cur.num(4 if version == 2 else 8)
+        source = None
+        if what == "write":
+            cur.skip(4 if version == 2 else 8)
+            source = (cur.data, *_opaque(cur), side)
+        return what, nfs.names.get(handle, ""), handle, at, source
+    if what == "link":
+        handle = _handle(cur, version)
+    path = nfs.below(handle, _xdr_text(cur))
+    if what == "rename":
+        path += " > " + nfs.below(_handle(cur, version), _xdr_text(cur))
+    return what, path, handle, 0, None
+
+
+def _nfs_size(cur, version):
+    """The size of a file from the attributes that stand here."""
+    if version == 3 and not cur.num(4):
+        return None
+    cur.skip(20)
+    size_ = cur.num(4 if version == 2 else 8)
+    cur.skip(44 if version == 2 else 56)
+    return size_
+
+
+def _nfs_answer(nfs, version, call, cur, side):
+    """What an answer adds; ``cur`` is None for a call that was never answered."""
+    what, path, handle, at, source = call
+    status = cur.num(4) if cur else None
+    if what == "write":
+        if status:
+            nfs.note(what, path or "a file", status)
+        else:
+            nfs.take(nfs.file(handle), "written", at, source)
+        return
+    if what == "read":
+        if status:
+            nfs.note(what, path or "a file", status)
+        elif cur:
+            f = nfs.file(handle)
+            known = _nfs_size(cur, version)
+            f["size"] = known if known is not None else f["size"]
+            if version == 3:
+                cur.skip(8)
+            nfs.take(f, "read", at, (cur.data, *_opaque(cur), side))
+        return
+    nfs.note(what, path, status)
+    if status == 0 and what in _NFS_MAKES and (version != 3 or what == "lookup" or cur.num(4)) \
+            and not (version == 2 and what == "symbolic link"):
+        nfs.learn(_handle(cur, version), path)
+
+
+def _nfs4_attributes(cur):
+    cur.skip(4 * min(cur.num(4), 1 << 16))
+    _opaque(cur)
+
+
+def _nfs4_open(cur):
+    """The arguments of OPEN -> (whether it creates, the name)"""
+    cur.skip(20)
+    _opaque(cur)
+    creates = cur.num(4) == 1
+    if creates:
+        how = cur.num(4)
+        if how in (2, 3):
+            cur.skip(8)
+        if how != 2:
+            _nfs4_attributes(cur)
+    claim = cur.num(4)
+    if claim == 1:
+        cur.skip(4)
+    elif claim in (2, 5):
+        cur.skip(16)
+    return creates, _xdr_text(cur) if claim in (0, 2, 3) else ""
+
+
+def _nfs4_ask(cur, side):
+    """The operations of a compound call, up to the first that is not known -> [(number, what it needs), ...]"""
+    _opaque(cur)
+    cur.skip(4)
+    out = []
+    for _ in range(min(cur.num(4), 256)):
+        op = cur.num(4)
+        told = None
+        if op in _NFS4_ASKS:
+            cur.skip(_NFS4_ASKS[op])
+        elif op == 22:
+            told = _handle(cur, 4)
+        elif op in _NFS4_NAMED:
+            told = _xdr_text(cur)
+            if op == 29:
+                told = (told, _xdr_text(cur))
+        elif op == 9:
+            cur.skip(4 * min(cur.num(4), 1 << 16))
+        elif op in (17, 34, 37):
+            cur.skip(16 if op == 34 else 0)
+            _nfs4_attributes(cur)
+        elif op == 6:
+            kind = cur.num(4)
+            if kind == 5:
+                _opaque(cur)
+            elif kind in (3, 4):
+                cur.skip(8)
+            told = _xdr_text(cur)
+            _nfs4_attributes(cur)
+        elif op == 18:
+            told = _nfs4_open(cur)
+        elif op == 25:
+            cur.skip(16)
+            told = cur.num(8)
+            cur.skip(4)
+        elif op == 26:
+            cur.skip(24)
+            cur.skip(4 * min(cur.num(4), 1 << 16))
+        elif op == 38:
+            cur.skip(16)
+            at = cur.num(8)
+            cur.skip(4)
+            told = (at, (cur.data, *_opaque(cur), side))
+        else:
+            break
+        out.append((op, told))
+    return out
+
+
+def _nfs4_opened(cur):
+    """Steps over the result of OPEN."""
+    cur.skip(40)
+    cur.skip(4 * min(cur.num(4), 1 << 16))
+    kind = cur.num(4)
+    if kind in (1, 2):
+        cur.skip(20)
+        if kind == 2:
+            cur.skip(12)
+        cur.skip(12)
+        _opaque(cur)
+    elif kind == 3 and cur.num(4) in (1, 2):
+        cur.skip(4)
+
+
+def _nfs4_result(op, cur):
+    """Steps over the result of an operation whose content is not used."""
+    if op in _NFS4_ANSWERS:
+        cur.skip(_NFS4_ANSWERS[op])
+    elif op == 9:
+        _nfs4_attributes(cur)
+    elif op == 6:
+        cur.skip(20)
+        cur.skip(4 * min(cur.num(4), 1 << 16))
+    elif op == 18:
+        _nfs4_opened(cur)
+    elif op == 27:
+        _opaque(cur)
+    elif op == 26:
+        cur.skip(8)
+        while cur.num(4):
+            cur.skip(8)
+            _opaque(cur)
+            _nfs4_attributes(cur)
+        cur.skip(4)
+    else:
+        raise IndexError
+
+
+def _nfs4_answer(nfs, asked, cur, side):
+    """Follows the operations of a compound call and their results; without an answer only what was asked is told."""
+    if cur:
+        cur.skip(4)
+        _opaque(cur)
+        cur.skip(4)
+    handle, path, saved = None, "", (None, "")
+    for op, told in asked:
+        status = None
+        if cur:
+            if cur.num(4) != op:
+                return
+            status = cur.num(4)
+        name = told[1] if op == 18 else told if op in (6, 11, 15, 28, 33) else ""
+        folder = path
+        if name:
+            path = _joined(folder, name)
+            what = _NFS4_NAMED.get(op) or ("create" if op == 6 or told[0] else "open")
+            nfs.note(what, path, status)
+            handle = None
+        elif op == 29:
+            nfs.note("rename", "%s > %s" % (_joined(saved[1], told[0]), _joined(folder, told[1])), status)
+        if status:
+            if op in (25, 38):
+                nfs.note("read" if op == 25 else "write", path or "a file", status)
+            return
+        if op == 22:
+            handle, path = told, nfs.names.get(told, "")
+        elif op == 24:
+            handle, path = None, "/"
+        elif op == 32:
+            saved = handle, path
+        elif op == 31:
+            handle, path = saved
+        elif op in (11, 28):
+            path = folder
+        elif op == 38:
+            nfs.take(nfs.file(handle or path.encode(), path), "written", *told)
+        if not cur:
+            continue
+        if op == 10:
+            handle = _handle(cur, 4)
+            nfs.learn(handle, path)
+        elif op == 25:
+            last = cur.num(4)
+            a, b = _opaque(cur)
+            f = nfs.file(handle or path.encode(), path)
+            nfs.take(f, "read", told, (cur.data, a, b, side))
+            f["size"] = told + b - a if last else f["size"]
+        else:
+            _nfs4_result(op, cur)
+
+
+def _mount_ask(proc, cur):
+    return (proc, _xdr_text(cur) if proc in (1, 3) else "")
+
+
+def _mount_answer(nfs, version, call, cur):
+    proc, path = call
+    if proc == 1:
+        status = cur.num(4) if cur else None
+        nfs.note("mount", path, status)
+        if status == 0:
+            nfs.learn(_handle(cur, 3 if version == 3 else 2), path)
+    elif proc == 3:
+        nfs.note("unmount", path)
+    elif proc == 5 and cur:
+        while cur.num(4):
+            path, hosts = _xdr_text(cur), []
+            while cur.num(4):
+                hosts.append(_xdr_text(cur))
+            nfs.say.add("nfs", path, "exported to %s" % (", ".join(hosts[:50]) or "all"))
+
+
+def _program(number):
+    return _SUNRPC.get(number, "program %d" % number)
+
+
+def _portmap_ask(version, proc, cur):
+    if proc != 3:
+        return (proc, "")
+    number, wanted = cur.num(4), cur.num(4)
+    way = {6: "tcp", 17: "udp"}.get(cur.num(4), "") if version == 2 else txt(_xdr_text(cur))
+    return (proc, "%s v%d %s" % (_program(number), wanted, way))
+
+
+def _portmap_answer(say, version, call, cur):
+    proc, wanted = call
+    if proc == 3:
+        where = "" if not cur else "port %d" % cur.num(4) if version == 2 else txt(_xdr_text(cur))
+        say.add("rpc", "portmap where is %s" % wanted, "not there" if where == "port 0" else where)
+    elif proc == 4:
+        rows = []
+        while cur and cur.num(4) and len(rows) < 500:
+            number, there = cur.num(4), cur.num(4)
+            way, port = (cur.num(4), cur.num(4)) if version == 2 else (_xdr_text(cur), _xdr_text(cur))
+            if version != 2:
+                _xdr_text(cur)
+            rows.append("%s v%d %s %s" % (_program(number), there, {6: "tcp", 17: "udp"}.get(way, way), port))
+        say.add("rpc", "portmap list", _count(len(rows), "program"), [["programs", "\n".join(rows)]])
+
+
+def _rpc_call(cur, say):
+    """The head of a call -> (program, version, procedure, bytes that stand before its arguments), or None"""
+    if cur.num(4) != 2:
+        return None
+    program, version, proc, flavor = (cur.num(4) for _ in range(4))
+    a, b = _opaque(cur, 400)
+    before = 0
+    if flavor == 1:
+        who = _Bytes(cur.data, a + 4, b)
+        host = txt(_xdr_text(who, 255))
+        user, group = who.num(4), who.num(4)
+        say.add("rpc", "user %d on %s" % (user, host or "?"), "group %d" % group, [["host", host], ["uid", str(user)]],
+                ("rpc", "user", host, user))
+    elif flavor == 6:
+        who = _Bytes(cur.data, a + 4, b)
+        control, _, service = who.num(4), who.num(4), who.num(4)
+        if control or service == 3:
+            say.add("rpc", "%s v%d" % (_program(program), version), "encrypted" if not control else "Kerberos")
+            return None
+        before = 8 if service == 2 else 0
+    cur.skip(4)
+    _opaque(cur, 400)
+    return program, version, proc, before
+
+
+def _sunrpc_ask(nfs, call, cur, side):
+    program, version, proc, before = call
+    cur.skip(before)
+    if program == 100003:
+        return _nfs4_ask(cur, side) if version == 4 and proc == 1 else _nfs_ask(nfs, version, proc, cur, side) \
+            if version in (2, 3) else None
+    if program == 100005:
+        return _mount_ask(proc, cur)
+    if program == 100000:
+        return _portmap_ask(version, proc, cur)
+    if proc:
+        nfs.say.add("rpc", "%s v%d" % (_program(program), version), "procedure %d" % proc)
+    return None
+
+
+def _sunrpc_answer(nfs, call, asked, cur, side):
+    program, version, _, before = call
+    if cur:
+        cur.skip(before)
+    if program == 100003 and version == 4:
+        _nfs4_answer(nfs, asked, cur, side)
+    elif program == 100003:
+        _nfs_answer(nfs, version, asked, cur, side)
+    elif program == 100005:
+        _mount_answer(nfs, version, asked, cur)
+    elif program == 100000:
+        _portmap_answer(nfs.say, version, asked, cur)
+
+
+def sunrpc(t, ctx):
+    """Who calls, what is mounted, the files looked up and changed; what was read and written as files."""
+    out = ctx.found = []
+    nfs = _Nfs(_Lines(out))
+    waiting = {}
+    told = [row for side in (Side(t, 0), Side(t, 1)) for row in _rpc_records(t, side)]
+    for _, who, data, a, b, side in _in_turn(told):
+        cur = _Bytes(data, a, b)
+        try:
+            key, answer = (cur.num(4), who), cur.num(4)
+            if not answer:
+                call = _rpc_call(cur, nfs.say)
+                asked = _sunrpc_ask(nfs, call, cur, side) if call else None
+                if asked:
+                    waiting[key] = (call, asked)
+            elif answer == 1:
+                call, asked = waiting.pop((key[0], 1 - who), (None, None))
+                if call is None or cur.num(4):
+                    continue
+                cur.skip(4)
+                _opaque(cur, 400)
+                if cur.num(4) == 0:
+                    _sunrpc_answer(nfs, call, asked, cur, side)
+        except IndexError:
+            continue
+    for call, asked in waiting.values():
+        _sunrpc_answer(nfs, call, asked, None, None)
+    nfs.list_files(ctx)
+    return out
+
+
+_PJL_HEAD = re.compile(rb"\x1b%-12345X@PJL")
+_PJL_LINE = re.compile(rb"@PJL\s+(SET|JOB|COMMENT|ENTER|FS\w+|RD\w+|INFO|INQUIRE|DINQUIRE|DEFAULT|INITIALIZE|RESET|OPMSG|RDYMSG|"
+                       rb"STMSG|DM\w+|PASSWORD)\b[ \t]*(.{0,1024})", re.I)
+_PJL_VALUE = re.compile(r"[=:]")
+_PJL_NAMES = {"username": "user", "user": "user", "user name": "user", "jobname": "job", "name": "job", "job name": "job",
+              "language": "language", "computername": "computer", "copies": "copies", "qty": "copies",
+              "app filename": "job", "drivername": "driver"}
+_PJL_LOUD = re.compile(rb"FS|RD[^Y]|DEFAULT|INITIALIZE|RESET|DM|PASSWORD|INFO|INQUIRE|DINQUIRE|RDYMSG|OPMSG|STMSG", re.I)
+PJL_JOBS = 500
+PJL_HEAD = 1 << 14
+
+
+def pjl(t, ctx):
+    """The name and the user of every print job, and the commands that are no part of printing."""
+    out = ctx.found = []
+    say = _Lines(out)
+    d = t.data[0]
+    at = 0
+    for _ in range(PJL_JOBS):
+        m = _PJL_HEAD.search(d, at)
+        if not m:
+            break
+        at = m.end()
+        told = {}
+        for line in lines(d[m.start():m.start() + PJL_HEAD], 200):
+            line = line.removeprefix(b"\x1b%-12345X")
+            if not line.startswith(b"@PJL"):
+                break
+            said = _PJL_LINE.match(line)
+            if not said:
+                continue
+            if _PJL_LOUD.match(said.group(1)):
+                say.add("print", "%s %s" % (txt(said.group(1)).upper(), txt(said.group(2))), "printer command")
+                continue
+            for part in said.group(2).decode("utf-8", "replace").strip('" ').split(";"):
+                pair = _PJL_VALUE.split(part, 1)
+                name = _PJL_NAMES.get(pair[0].strip(' "').lower())
+                value = pair[-1].strip(' "').split('"')[0]
+                if name and value and len(pair) == 2:
+                    told.setdefault(name, value)
+        if told.get("job") or told.get("user"):
+            say.add("print", "job %s" % told.get("job", "?"), "user %s" % told["user"] if "user" in told else "", list(told.items()))
+    return out
+
+
+_MODBUS = {1: "read coils", 2: "read discrete inputs", 3: "read holding registers", 4: "read input registers",
+           5: "write coil", 6: "write register", 7: "read exception status", 8: "diagnostics", 11: "read event counter",
+           12: "read event log", 15: "write coils", 16: "write registers", 17: "report server id", 20: "read file record",
+           21: "write file record", 22: "mask write register", 23: "read and write registers", 24: "read FIFO queue",
+           43: "read device identification", 90: "UMAS"}
+_MODBUS_ERRORS = {1: "illegal function", 2: "illegal data address", 3: "illegal data value", 4: "device failure",
+                  5: "acknowledged", 6: "device busy", 8: "memory parity error", 10: "gateway path unavailable",
+                  11: "gateway target did not respond"}
+_MODBUS_DIAGNOSTICS = {0: "return query data", 1: "restart communications", 2: "return diagnostic register", 4: "force listen only",
+                       10: "clear counters"}
+READ_PLACES = 100
+
+
+def _modbus_size(d, p):
+    n = int.from_bytes(d[p + 4:p + 6], "big")
+    return 6 + n if d[p + 2:p + 4] == b"\x00\x00" and 2 <= n <= 260 else 0
+
+
+def _span(start, n):
+    return "%d-%d" % (start, start + n - 1) if n > 1 else str(start)
+
+
+def _words(raw):
+    return " ".join(str(int.from_bytes(raw[k:k + 2], "big")) for k in range(0, len(raw) - 1, 2))
+
+
+def _modbus_write(function, cur):
+    """What a request changes, in words; '' if it changes nothing."""
+    if function == 5:
+        at, value = cur.num(2), cur.num(2)
+        return "write coil %d = %s" % (at, {0: "off", 0xFF00: "on"}.get(value, "0x%04x" % value))
+    if function == 6:
+        return "write register %d = %d" % (cur.num(2), cur.num(2))
+    if function == 15:
+        at, n = cur.num(2), cur.num(2)
+        raw = cur.raw(cur.num(1))
+        return "write coils %s = %s" % (_span(at, n), "".join(str(raw[k >> 3] >> (k & 7) & 1) for k in range(min(n, 8 * len(raw)))))
+    if function == 16:
+        at, n = cur.num(2), cur.num(2)
+        return "write registers %s = %s" % (_span(at, n), _words(cur.raw(cur.num(1))))
+    if function == 21:
+        return "write file record"
+    if function == 22:
+        return "mask write register %d and 0x%04x or 0x%04x" % (cur.num(2), cur.num(2), cur.num(2))
+    if function == 23:
+        cur.skip(4)
+        at, n = cur.num(2), cur.num(2)
+        return "write registers %s = %s" % (_span(at, n), _words(cur.raw(cur.num(1))))
+    if function == 8:
+        code = cur.num(2)
+        return "diagnostics, %s" % _MODBUS_DIAGNOSTICS.get(code, "function %d" % code)
+    return ""
+
+
+class _Places:
+    """The places read by each kind of request, gathered in one field of its line."""
+
+    def __init__(self):
+        self.have = {}
+
+    def add(self, found, place):
+        if found is None:
+            return
+        places = self.have.setdefault(id(found), [])
+        if place not in places and len(places) < READ_PLACES:
+            places.append(place)
+            fields = [f for f in found["fields"] if f[0] != "places"]
+            found["fields"][:] = fields + [["places", ", ".join(places)]]
+
+
+def modbus(t, ctx):
+    """The functions asked for by name; every write and restart on a line of its own, and what was refused."""
+    out = ctx.found = []
+    say, read_ = _Lines(out), _Places()
+    sides = (Side(t, 0), Side(t, 1))
+    told = [(side.order(b), side.side, a, b) for side in sides for a, b in _framed(side, 8, _modbus_size)]
+    for _, who, a, b in _in_turn(told):
+        cur = _Bytes(sides[who].data, a + 6, b)
+        try:
+            unit, function = "unit %d" % cur.num(1), cur.num(1)
+            name = _MODBUS.get(function & 0x7F, "function %d" % (function & 0x7F))
+            if who:
+                if function & 0x80:
+                    code = cur.num(1)
+                    say.add("modbus", "%s refused" % name, "%s, %s" % (unit, _MODBUS_ERRORS.get(code, "error %d" % code)))
+                continue
+            changed = _modbus_write(function, cur)
+            if changed:
+                say.add("modbus", changed, unit, [["function", "%d %s" % (function, name)]])
+                continue
+            found = say.add("modbus", name, unit, [["function", str(function)]])
+            if 1 <= function <= 4:
+                read_.add(found, _span(cur.num(2), cur.num(2)))
+        except IndexError:
+            continue
+    return out
+
+
+_DNP3 = {0: "confirm", 1: "read", 2: "write", 3: "select", 4: "operate", 5: "direct operate", 6: "direct operate, no answer",
+         7: "freeze", 8: "freeze, no answer", 9: "freeze and clear", 10: "freeze and clear, no answer", 11: "freeze at time",
+         12: "freeze at time, no answer", 13: "cold restart", 14: "warm restart", 15: "initialize data",
+         16: "initialize application", 17: "start application", 18: "stop application", 19: "save configuration",
+         20: "enable unsolicited answers", 21: "disable unsolicited answers", 22: "assign class", 23: "measure delay",
+         24: "record time", 25: "open file", 26: "close file", 27: "delete file", 28: "read file info",
+         29: "authenticate file", 30: "abort file", 31: "activate configuration", 32: "authenticate",
+         33: "authenticate, no answer", 129: "answer", 130: "unsolicited answer", 131: "authentication answer"}
+_DNP3_LOUD = frozenset((2, 3, 4, 5, 6, 9, 10, 13, 14, 15, 16, 17, 18, 19, 21, 25, 27, 31))
+_DNP3_CONTROL = {0: "nul", 1: "pulse on", 2: "pulse off", 3: "latch on", 4: "latch off"}
+_DNP3_TRIP = {0: "", 1: ", close", 2: ", trip", 3: ""}
+_DNP3_ANALOG = {1: 4, 2: 2, 3: 4, 4: 8}
+
+
+def _dnp3_size(d, p):
+    if d[p] != 5 or d[p + 1] != 0x64 or d[p + 2] < 5:
+        return 0
+    n = d[p + 2] - 5
+    return 10 + n + 2 * ((n + 15) // 16)
+
+
+def _dnp3_user_data(d, a, b):
+    """The bytes of a link frame without the check sums between them."""
+    out = bytearray()
+    n = d[a + 2] - 5
+    p = a + 10
+    while n > 0 and p < b:
+        out += d[p:min(b, p + min(n, 16))]
+        n -= 16
+        p += 18
+    return bytes(out)
+
+
+def _dnp3_object(cur):
+    """The first object of a request in words: its kind, and for a command the point and what is to happen."""
+    group, variation, how = cur.num(1), cur.num(1), cur.num(1)
+    said = "g%dv%d" % (group, variation)
+    if how in (0x17, 0x28):
+        wide = 1 if how == 0x17 else 2
+        count, point = cur.num(wide), cur.num(wide)
+        said += " point %d" % point
+        if group == 12 and variation == 1:
+            code = cur.num(1)
+            said += ", %s%s" % (_DNP3_CONTROL.get(code & 15, "code %d" % (code & 15)), _DNP3_TRIP[code >> 6])
+        elif group == 41 and variation in _DNP3_ANALOG:
+            raw = cur.raw(_DNP3_ANALOG[variation])
+            said += " = %g" % struct.unpack({1: "<i", 2: "<h", 3: "<f", 4: "<d"}[variation], raw)[0]
+        said += ", %d points" % count if count > 1 else ""
+    elif how in (0, 1):
+        wide = how + 1
+        first, last = cur.num(wide), cur.num(wide)
+        said += " points %s" % _span(first, last - first + 1)
+    elif how == 6:
+        said += " all"
+    return said
+
+
+def dnp3(t, ctx):
+    """The functions asked for by name; every command, write, stop and restart on a line of its own."""
+    out = ctx.found = []
+    say, read_ = _Lines(out), _Places()
+    sides = (Side(t, 0), Side(t, 1))
+    told = [(side.order(b), side.side, a, b) for side in sides for a, b in _framed(side, 10, _dnp3_size)]
+    for _, who, a, b in _in_turn(told):
+        d = sides[who].data
+        data = _dnp3_user_data(d, a, b)
+        if len(data) < 3 or not data[0] & 0x40:
+            continue
+        function = data[2]
+        name = _DNP3.get(function, "function %d" % function)
+        way = "%d > %d" % (_le(d, a + 6, 2), _le(d, a + 4, 2))
+        said = ""
+        if function not in (0, 129, 130, 131):
+            try:
+                said = _dnp3_object(_Bytes(data, 3, None, "little"))
+            except IndexError:
+                pass
+        if function in _DNP3_LOUD:
+            say.add("dnp3", "%s %s" % (name, said) if said else name, way, [["function", str(function)]])
+            continue
+        found = say.add("dnp3", name, way, [["function", str(function)]])
+        if said:
+            read_.add(found, said)
+    return out
+
+
+_S7 = {0x00: "CPU services", 0x04: "read", 0x05: "write", 0x1A: "request download", 0x1B: "send block",
+       0x1C: "end download", 0x1D: "start upload", 0x1E: "upload", 0x1F: "end upload", 0x28: "program control",
+       0x29: "stop", 0xF0: "set up communication"}
+_S7_LOUD = frozenset((0x05, 0x1A, 0x1B, 0x1C, 0x1D, 0x28, 0x29))
+_S7_GROUPS = {0: "mode change", 1: "programmer command", 2: "cyclic data", 3: "block function", 4: "CPU function",
+              5: "security", 6: "send or receive", 7: "time function"}
+_S7_SERVICES = {(3, 1): "list blocks", (3, 2): "list blocks of a type", (3, 3): "block info", (4, 1): "read system status",
+                (4, 2): "subscribe to messages", (5, 1): "PLC password", (5, 2): "clear PLC password", (7, 1): "read clock",
+                (7, 2): "set clock", (7, 3): "read clock", (7, 4): "set clock"}
+_S7_AREAS = {0x81: "I", 0x82: "Q", 0x83: "M", 0x84: "DB", 0x85: "DI", 0x86: "L", 0x1C: "C", 0x1D: "T"}
+_S7_TYPES = {1: "bit", 2: "byte", 3: "char", 4: "word", 5: "int", 6: "dword", 7: "dint", 8: "real", 28: "counter", 29: "timer"}
+_S7_CONTROL = {"P_PROGRAM": "start", "_INSE": "activate block", "_DELE": "delete block", "_MODU": "copy RAM to ROM", "_GARB": "compress memory"}
+
+
+def _tpkt_size(d, p):
+    n = int.from_bytes(d[p + 2:p + 4], "big")
+    return n if d[p] == 3 and d[p + 1] == 0 and n >= 7 else 0
+
+
+def _s7_place(cur):
+    """One item of a read or write request as it is written in a program: DB1.10.0 4 x word."""
+    if cur.num(1) != 0x12:
+        raise IndexError
+    n = cur.num(1)
+    inner = _Bytes(cur.data, cur.skip(n), cur.p)
+    if inner.num(1) != 0x10 or n < 10:
+        return "a symbol"
+    kind, count, base, area, at = inner.num(1), inner.num(2), inner.num(2), inner.num(1), inner.num(3)
+    name = _S7_AREAS.get(area, "area 0x%02x " % area)
+    place = str(at) if area in (0x1C, 0x1D) else "%d.%d" % (at >> 3, at & 7)
+    return "%s%s, %d x %s" % ("%s%d." % (name, base) if area in (0x84, 0x85) else name, place, count,
+                              _S7_TYPES.get(kind, "type %d" % kind))
+
+
+def _s7_values(cur, count):
+    """The values of a write request, in hexadecimal."""
+    out = []
+    for _ in range(count):
+        cur.skip(1)
+        kind, n = cur.num(1), cur.num(2)
+        n = (n + 7) // 8 if kind in (3, 4, 5) else n
+        out.append(_hex(cur.raw(n)))
+        cur.skip(min(cur.left(), n & 1))
+    return out
+
+
+def _s7_ask(function, cur, data):
+    """The rest of a request in words."""
+    if function in (4, 5):
+        count = cur.num(1)
+        places = [_s7_place(cur) for _ in range(min(count, 32))]
+        if function == 5:
+            values = _s7_values(data, len(places))
+            places = ["%s = %s" % pair for pair in zip(places, values)]
+        return "; ".join(places)
+    if function in (0x1A, 0x1B, 0x1C, 0x1D):
+        cur.skip(7)
+        name = txt(cur.raw(cur.num(1)))
+        return name
+    if function == 0x28:
+        cur.skip(7)
+        block = txt(cur.raw(cur.num(2)))
+        name = txt(cur.raw(cur.num(1)))
+        return " ".join(x for x in (_S7_CONTROL.get(name, name), block) if x)
+    return ""
+
+
+def _s7_request(d, p, end, say, read_, who):
+    head = _Bytes(d, p, end)
+    if head.num(1) != 0x32:
+        return
+    kind = head.num(1)
+    head.skip(4)
+    n, more = head.num(2), head.num(2)
+    if kind in (2, 3):
+        fault = head.num(2)
+        if fault and n:
+            say.add("s7comm", "%s refused" % _S7.get(head.num(1), "request"), "error 0x%04x" % fault)
+        return
+    at = head.skip(n)
+    cur, data = _Bytes(d, at, at + n), _Bytes(d, at + n, min(end, at + n + more))
+    if kind == 7:
+        cur.skip(5)
+        what, service = cur.num(1), cur.num(1)
+        if what >> 4 == 4 or not what >> 4 and not who:
+            group = _S7_GROUPS.get(what & 15, "group %d" % (what & 15))
+            say.add("s7comm", _S7_SERVICES.get((what & 15, service), "%s %d" % (group, service)), group)
+        return
+    if kind != 1:
+        return
+    function = cur.num(1)
+    name = _S7.get(function, "function 0x%02x" % function)
+    try:
+        said = _s7_ask(function, cur, data)
+    except IndexError:
+        said = ""
+    if function in _S7_LOUD:
+        say.add("s7comm", "%s %s" % (name, said) if said else name, "", [["function", "0x%02x" % function]])
+    else:
+        found = say.add("s7comm", name, "", [["function", "0x%02x" % function]])
+        if said:
+            read_.add(found, said)
+
+
+def s7comm(t, ctx):
+    """The functions asked for by name; every write, stop, start and block sent on a line of its own."""
+    out = ctx.found = []
+    say, read_ = _Lines(out), _Places()
+    sides = (Side(t, 0), Side(t, 1))
+    told = [(side.order(b), side.side, a, b) for side in sides for a, b in _framed(side, 7, _tpkt_size)]
+    for _, who, a, b in _in_turn(told):
+        d = sides[who].data
+        start = a + 5 + d[a + 4]
+        if d[a + 5] & 0xF0 != 0xF0 or start >= b:
+            continue
+        try:
+            _s7_request(d, start, b, say, read_, who)
+        except IndexError:
+            continue
+    return out
 
 
 def rdp(t, ctx):
@@ -3390,7 +5353,18 @@ def nbns(t, ctx):
 
 
 def quic(t, ctx):
-    b = t.data[0]
+    keys = _keys(ctx.session)
+    plain, r = _quic_opened(t, keys, ctx.cap)
+    out = _quic_version(t.data[0]) + _handshake([(who + 1, body) for who, body in r.hellos], ctx, True)
+    if not r.ok:
+        return out + ([item("note", "not decrypted", r.why)] if len(keys) else [])
+    ctx.found = out = _opened_note(r) + out + [got for got in (cert_item(der, ctx.t0) for der in r.certs[:20]) if got]
+    if r.lost:
+        out.append(item("note", "%s missing from the capture" % size(r.lost), "gaps in the stream"))
+    return out + _quic_inside(plain, r, ctx)
+
+
+def _quic_version(b):
     if len(b) < 7 or not b[0] & 0x80:
         return []
     ver = int.from_bytes(b[1:5], "big")
@@ -3398,11 +5372,119 @@ def quic(t, ctx):
         ["destination id", bytes(b[6:6 + b[5]]).hex()]])]
 
 
+def dtls(t, ctx):
+    keys = _keys(ctx.session)
+    plain, r = _dtls_opened(t, keys, ctx.cap, ctx)
+    out = _handshake(r.hellos, ctx, dtls=True)
+    if not r.ok:
+        return out + ([item("note", "not decrypted", r.why)] if len(keys) else [])
+    ctx.found = out = _opened_note(r) + out
+    return out + _inside(plain, r, ctx)
+
+
+def _opened_note(r):
+    said = " · ".join(x for x in (r.version_name, r.suite_name, r.alpn, r.why) if x)
+    return [item("tls", "partly decrypted" if r.why and not r.cut else "decrypted", said, [
+        ["version", r.version_name], ["cipher", r.suite_name], ["alpn", r.alpn], ["sni", r.sni],
+        ["resumed", "yes" if r.resumed else ""], ["early data", size(r.early) if r.early else ""], ["stopped", r.why]])]
+
+
+def _quic_inside(plain, r, ctx):
+    """Items of what the streams of a QUIC session carried."""
+    said, unread, other = [], 0, True
+    for conn in r.conns:
+        if h3.speaks(conn.alpn, conn.streams):
+            other = False
+            messages, missed = h3.messages(conn.streams, ctx.cap)
+            said += messages
+            unread += missed
+    if other:
+        return _inside(plain, r, ctx)
+    before = ctx.found
+    out = h2(said, ctx)
+    ctx.found = before + out
+    return out + ([item("note", "%d header block%s not decoded" % (unread, "s"[:unread > 1]), "")] if unread else [])
+
+
+def _keys(session):
+    keys = getattr(session, "keys", None)
+    return tlsdec.KeyLog() if keys is None else keys
+
+
+def _datagram_times(t):
+    """When each chunk of a UDP talk arrived."""
+    times = [None] * len(t.chunks)
+    seen = [0, 0]
+    for n, (side, _) in enumerate(t.chunks):
+        times[n] = t.at[side][1][seen[side]]
+        seen[side] += 1
+    return times
+
+
+def _dtls_opened(t, keys, cap, ctx):
+    """-> (talk, tlsdec.Result): with keys that fit, the talk is the application data, one chunk for each record."""
+    times = _datagram_times(t)
+    r = _resuming(ctx, keys, lambda: tlsdec.decrypt_dtls(t.chunks, keys, times, cap))
+    if not r.ok:
+        return t, r
+    p = Talk()
+    p.opened = True
+    p.chunks = [[side, body] for side, body in r.chunks]
+    p.at = list(r.at)
+    p.bytes = sum(len(body) for _, body in p.chunks)
+    p.lost, p.cut = t.lost, t.cut or r.cut
+    return p, r
+
+
+RESUMED_LOOK = 16
+
+
+def _resuming(ctx, keys, run):
+    """What ``run`` decrypts; a session that resumes one not opened yet gets the handshakes with the same server before it."""
+    r = run()
+    if r.why != tlsdec.RESUMED:
+        return r
+    st = ctx.session.store
+    udp = ctx.app == "dtls"
+    end = (ctx.server, ctx.port)
+    if (end, udp) not in keys.peers:
+        flows = ctx.flows_at({end}, "udp" if udp else "tcp").get(end, [])
+        keys.peers[end, udp] = [st.t0[i] for i in flows], flows
+    starts, flows = keys.peers[end, udp]
+    upto = bisect.bisect_right(starts, ctx.t0)
+    for flow in flows[max(0, upto - RESUMED_LOOK):upto]:
+        if flow == ctx.flow or flow in keys.looked:
+            continue
+        keys.looked.add(flow)
+        t = read(ctx.session, ctx.reader, flow, tlsdec.HANDSHAKE_LOOK)
+        if udp:
+            tlsdec.decrypt_dtls(t.chunks, keys, limit=0)
+        else:
+            tlsdec.decrypt(t.data[0], t.data[1], keys, limit=0)
+    return run()
+
+
+def _quic_opened(t, keys, cap):
+    """-> (talk, quicdec.Result): with keys that fit, the talk is what the streams carried, one after the other."""
+    r = quicdec.decrypt(t.chunks, keys, _datagram_times(t), cap)
+    if not r.ok:
+        return t, r
+    p = Talk()
+    p.tcp = p.opened = True
+    p.chunks = [[side, body] for side, body in r.chunks]
+    p.at, p.gaps, p.lost = list(r.at), list(r.gaps), r.lost
+    p.bytes = sum(len(body) for _, body in p.chunks)
+    p.cut = t.cut or r.cut
+    return p, r
+
+
 READERS = {"http": http, "tls": tls, "ssh": ssh, "ftp": ftp, "smtp": smtp, "pop3": pop3, "imap": imap,
            "telnet": telnet, "dns": dns, "mdns": dns, "llmnr": dns, "dhcp": dhcp, "smb": smb, "kerberos": kerberos,
            "ldap": ldap, "snmp": snmp, "mqtt": mqtt, "redis": redis, "mysql": mysql, "postgres": postgres,
            "rdp": rdp, "socks": socks, "irc": irc, "sip": sip, "rtsp": rtsp, "stratum": stratum, "bittorrent": bittorrent,
-           "tftp": tftp, "nbns": nbns, "quic": quic, "dcerpc": lambda t, ctx: ntlm(t), "netbios": smb}
+           "tftp": tftp, "nbns": nbns, "quic": quic, "dtls": dtls, "dcerpc": dcerpc, "netbios": smb,
+           "mssql": mssql, "radius": radius, "ntp": ntp, "sunrpc": sunrpc, "pjl": pjl, "modbus": modbus,
+           "dnp3": dnp3, "s7comm": s7comm}
 WIDE = (frozenset(READERS) | {"xmpp"}) - {"dns", "mdns", "llmnr", "nbns", "quic", "dhcp"}
 
 
@@ -3413,10 +5495,17 @@ _INSIDE = {993: "imap", 995: "pop3", 465: "smtp", 990: "ftp", 636: "ldap", 853: 
 
 def clear(session, reader, flow, cap=CAP, t=None):
     """-> (talk, tls).  With keys that fit, the talk is what was said inside TLS, after whatever was said in the
-    clear before it.  tls is the result of tlsdec.decrypt, or None when there was nothing to try."""
+    clear before it, or inside QUIC or DTLS.  tls is the result of tlsdec or quicdec, or None when there was nothing to try."""
     if t is None:
         t = read(session, reader, flow, cap)
-    return _cleared(t, getattr(session, "keys", None), _named(t, Ctx(session, flow, cap, reader)), cap)
+    ctx = Ctx(session, flow, cap, reader)
+    ctx.app = _named(t, ctx)
+    keys = _keys(session)
+    if ctx.app in ("quic", "dtls"):
+        if not len(keys):
+            return t, None
+        return _quic_opened(t, keys, cap) if ctx.app == "quic" else _dtls_opened(t, keys, cap, ctx)
+    return _cleared(t, keys, ctx)
 
 
 def _timed(before, inside, start):
@@ -3425,13 +5514,13 @@ def _timed(before, inside, start):
     return before[0][:k] + array("Q", (start + w for w in inside[0])), before[1][:k] + inside[1]
 
 
-def _cleared(t, keys, app, cap):
-    """``clear`` for a talk of the protocol ``app``."""
-    if keys is None or not len(keys) or not t.tcp or (app != "tls" and app not in STARTTLS):
+def _cleared(t, keys, ctx):
+    """``clear`` for a talk over TCP."""
+    if not len(keys) or not t.tcp or (ctx.app != "tls" and ctx.app not in STARTTLS):
         return t, None
-    r = tlsdec.decrypt(t.data[0], t.data[1], keys, t.chunks, limit=cap, at=t.at)
+    r = _resuming(ctx, keys, lambda: tlsdec.decrypt(t.data[0], t.data[1], keys, t.chunks, limit=ctx.cap, at=t.at))
     if not r.ok:
-        return t, (r if app == "tls" else None)
+        return t, (r if ctx.app == "tls" else None)
     p = Talk()
     p.tcp = p.opened = True
     left = [len(r.prefix[0]), len(r.prefix[1])]
@@ -3452,7 +5541,7 @@ def _cleared(t, keys, app, cap):
 
 
 def h2(msgs, ctx):
-    """HTTP/2 exchanges (tlsdec.h2_messages) as the same items HTTP/1 gives."""
+    """HTTP/2 and HTTP/3 exchanges (tlsdec.h2_messages, h3.messages) as the same items HTTP/1 gives."""
     out = ctx.found = []
     for m in msgs:
         req, resp = dict(m["request_headers"]), dict(m["response_headers"])
@@ -3468,9 +5557,9 @@ def h2(msgs, ctx):
         out.append(item("http", "%s %s" % (m["method"] or "?", url), info,
                         [["> " + k, v] for k, v in m["request_headers"]] + [["< " + k, v] for k, v in m["response_headers"]]))
         out += _http_logins({"authorization": req.get("authorization", "")}, host)
-        out += _http_sent(url, host, path, req, sent, len(sent) >= (_stated(req) or 0))
+        out += _http_sent(url, host, path, req, sent, len(sent) >= (_stated(req) or 0) and not m.get("request_torn"))
         out += _http_got(path.split("?")[0].rstrip("/").rsplit("/", 1)[-1] or host, url, resp, kind, body,
-                         whole and len(raw) >= (_stated(resp) or 0), coded)
+                         whole and len(raw) >= (_stated(resp) or 0) and not m.get("response_torn"), coded)
         if len(out) > MAX_ITEMS:
             break
     return out
@@ -3481,7 +5570,7 @@ def _spoken(plain, ctx):
     what its port is known for."""
     for side, ports in ((0, (ctx.cport, ctx.port)), (1, (ctx.port, ctx.cport))):
         head = plain.data[side][:detect.HEAD]
-        code = detect.tcp(head, len(head), *ports) & 0xFF
+        code = (detect.tcp if plain.tcp else detect.udp)(head, len(head), *ports) & 0xFF
         name = APPS[code] if code < len(APPS) else ""
         if name in READERS and name != "tls":
             return name
@@ -3528,10 +5617,11 @@ def _decrypted(out, plain, r, ctx):
 
 def worth(session, ids):
     """The flows of ``ids`` that a capture-wide run reads: those of a protocol with something to show.
-    TLS 1.3 shows nothing unless there are keys."""
+    TLS 1.3 and QUIC show nothing worth it unless there are keys."""
     st = session.store
     keys = len(getattr(session, "keys", None) or ())
-    return [i for i in ids if APPS[st.app[i]] in WIDE and (st.app[i] != 1 or keys or 0 < st.tlsv[i] < 0x0304)]
+    wide = WIDE | {"quic"} if keys else WIDE
+    return [i for i in ids if APPS[st.app[i]] in wide and (st.app[i] != 1 or keys or 0 < st.tlsv[i] < 0x0304)]
 
 
 def _found(run, t, ctx):
@@ -3544,10 +5634,15 @@ def _found(run, t, ctx):
                                  "shown is what was read before" if ctx.found else "")]
 
 
+_OLD_DTLS = re.compile(rb"\x16\x01\x00\x00\x00.{8}\x01", re.S)
+
+
 def _begun(t, ctx):
     """What the first bytes of each direction of a TCP talk begin.  The scan saw the segments as they were captured,
-    which need not be the order they were sent in."""
+    which need not be the order they were sent in.  Of UDP only the DTLS from before its RFC is told here."""
     app = detect.NONE
+    if not t.tcp and t.chunks and _OLD_DTLS.match(t.chunks[0][1]):
+        return "dtls"
     for side, chunk in t.chunks[:2] if t.tcp else ():
         ports = (ctx.port, ctx.cport) if side else (ctx.cport, ctx.port)
         head = bytes(chunk[:detect.HEAD])
@@ -3574,7 +5669,7 @@ def _told(t, ctx):
     if t.tcp and ctx.app in STARTTLS and not any(i["kind"] == "tls" for i in out):
         out += _found(tls, t, ctx)
     try:
-        plain, r = _cleared(t, getattr(ctx.session, "keys", None), ctx.app, ctx.cap)
+        plain, r = _cleared(t, _keys(ctx.session), ctx)
         if r is not None and r.ok:
             out = _decrypted(out, plain, r, ctx)
         elif r is not None:

@@ -9,6 +9,8 @@ One pass over the capture; writes a directory of flat little-endian arrays:
     retr.u16 (segments that repeat bytes of their direction + gaps not filled from their start)
     ending.u8 (0 not TCP, 1 open, 2 FIN both ways, 3 client reset, 4 server reset, 5 refused, 6 unanswered)
                                                                   one entry per flow, a = client
+    fact.u8 (1 executable or script, 2 content does not fit its type, 4 certificate for another name,
+             8 certificate outside its validity, 16 no such name, 32 ticket asked for with RC4 alone, 64 login refused)
     ips.bin (17 bytes each: family + address)   strings.txt (one per line, id = line)
     pkt_off.u64 pkt_flow.u32 (per frame)   flow_pk.u32 flow_ix.u64 (frames grouped by flow)
     tl_k.i64 tl_pk.u64 tl_by.u64 (timeline)   dns.tsv   asks.tsv   meta.json
@@ -32,7 +34,7 @@ from . import fingerprint as fp
 from . import quic
 from .proto import ETHERTYPES, LINKTYPES, PORT_PROTOCOLS, SERVER_PORTS
 
-VERSION = 9
+VERSION = 11
 CHUNK = 1 << 24
 MAX_PACKET = 1 << 18
 MAX_BLOCK = 1 << 28
@@ -53,6 +55,7 @@ HELD_SEGMENTS = 4
 AHEAD_SEGMENTS = 8
 AHEAD_BYTES = 1 << 16
 MAX_AHEAD = 1024
+MAX_TICKETS = 1024
 PRELUDE_RECORDS = 4
 METHOD_LEN = 16
 LOGIN_HEAD = 2048
@@ -62,6 +65,7 @@ MIDSTREAM_LOOKS = 8
 LOOKING = 4
 UNDECIDED, TLS_HELLO, HTTP_HEAD, NEITHER, DNS_CUT, TLS_LATER = 0, 1, 2, 5, 6, 7
 DNS_NEXT = LOOKING + MIDSTREAM_LOOKS
+COTP_NEXT = DNS_NEXT + 1
 SSH_WINDOW = 200
 DEFAULT_MAX_FLOWS = 1_000_000
 IDLE = 120.0
@@ -78,6 +82,9 @@ FRAG_MAX = 1 << 16
 FRAG_WAIT = 4096
 FRAG_TIME = 60.0
 HALF_MAX = 1 << 16
+MAX_TOLD = 1 << 14
+TOLD_TIME = 120.0
+TOLD_HEAD = 4096
 BARE = 38
 NFLOG_FIELDS = 32
 NEAR_BEFORE = 86400
@@ -88,11 +95,12 @@ _TL_LIMIT = 1 << 62
 (PK0, PK1, BY0, BY1, T0, T1, FL0, FL1, SYN, FIRST, W0, W1, APP, NAME, TLSV, JA3, JA3S, JA4, JA4S,
  JA4H, JA4X, JA4T, JA4TS, ACK0, ACK1, FID, IPA, IPB, MARK, TUN, TA, TB, VLAN, LOG, TID, QN,
  ISN0, ISN1, LATER, ASKED, NXT0, NXT1, GAP0, GAP1, GAPEND0, GAPEND1, TRACK, RETR, END,
- BASE0, BASE1, ACKED0, ACKED1) = range(53)
+ BASE0, BASE1, ACKED0, ACKED1, FACT, WEB) = range(55)
 NEXT_KNOWN, GAP_OPEN, DATA_SEEN, ACK_KNOWN = 1, 4, 16, 64
 SEQ_NEAR = 1 << 20
 NOT_TCP, OPEN, CLOSED, CLIENT_RESET, SERVER_RESET, REFUSED, UNANSWERED = range(7)
 DAMAGED, LOGIN, SELFSIGNED, FRAGMENTED = 1, 2, 4, 8
+TRIED, HEAD_OPEN, KIND_SHIFT, KIND, CHUNKED, ENCODED, BODY_FROM_1, BODY, NAMED = 1, 2, 2, 12, 16, 32, 64, 124, 128
 
 _Z12 = b"\x00" * 12
 _Z2 = b"\x00\x00"
@@ -109,6 +117,7 @@ _PPP_AT = {9: 0, 50: 0, 204: 1}
 _TYPE_AT = {104: 2, 242: 0}
 _IP_BEHIND = {109: 12, 226: 24}
 _UNREAD = "Link type "
+_TELL = frozenset((detect.FTP, detect.SIP, detect.RTSP))
 _HTTP = (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"CONNECT ", b"TRACE ")
 _UDP_TUN = {4789: 1, 8472: 1, 4790: 2, 6081: 3, 2152: 4, 3544: 5, 1701: 6, 6635: 7, 5247: 8}
 _IP_TUN = frozenset((4, 41, 47, 97, 137))
@@ -353,6 +362,8 @@ class Scanner:
         self.tl_scale = 1000.0
         self.streams = {}
         self.ahead = {}
+        self.tickets = {}
+        self.certs = {}
         self.ssh = {}
         self.names = {}
         self.names_full = False
@@ -375,6 +386,7 @@ class Scanner:
         self.waiting = 0
         self.halves = {}
         self.pairs = {}
+        self.told = {}
         self.undescribed = 0
         self.appended = 0
         self.linktypes = []
@@ -408,7 +420,7 @@ class Scanner:
 
     def new(self, key, ts, d, a=0, b=0, x=None):
         r = [0, 0, 0, 0, ts, ts, 0, 0, 0, d, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, len(self.recs), a, b,
-             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         if x is not None:
             r[VLAN] = x[0]
             if x[1] is not None:
@@ -702,6 +714,8 @@ class Scanner:
         if hit is None:
             return
         if tcp:
+            if self.told and r[PK0] + r[PK1] == 1:
+                self.announced(r, d, 6, sport, dport)
             flags = buf[l4 + 13]
             r[FL0 + d] |= flags
             if flags & 0x10 and not r[TRACK] & (NEXT_KNOWN << (1 - d)):
@@ -788,8 +802,63 @@ class Scanner:
                         r[APP] = a
                         if a == detect.QUIC:
                             r[QN] = QUIC_PACKETS
+                        elif not a and self.told:
+                            self.announced(r, d, 17, sport, dport, bytes(buf[u:min(pend, u + 2)]), pend - u)
+            if (r[APP] == detect.SIP or r[APP] == detect.TFTP) and pend > u:
+                self.tell(r, d, bytes(buf[u:min(pend, u + TOLD_HEAD)]), sport)
+            if r[APP] == detect.KERBEROS and pend > u:
+                self.kerberos(r, bytes(buf[u:pend]))
             if r[QN]:
                 self.quic(r, d, buf, u, pend)
+
+    def expect(self, proto, ip, port, app):
+        """Remember an endpoint of a stream that is about to start."""
+        if len(self.told) >= MAX_TOLD:
+            now = self.prev_ts
+            self.told = {key: told for key, told in self.told.items() if abs(now - told[1]) <= TOLD_TIME}
+            if len(self.told) >= MAX_TOLD:
+                self.told.clear()
+        self.told[bytes((proto,)) + ip + port.to_bytes(2, "big")] = (app, self.prev_ts)
+
+    def tell(self, r, d, data, sport):
+        """A payload of a stream that announces others: FTP, TFTP, or SIP and RTSP with their media."""
+        app = r[APP]
+        sender = self.ip_list[r[IPA + d]]
+        if app == detect.FTP:
+            for ip, port in detect.ftp_told(data):
+                self.expect(6, sender, port, detect.FTP_DATA)
+                if ip is not None and ip != sender:
+                    self.expect(6, ip, port, detect.FTP_DATA)
+            return
+        if app == detect.TFTP:
+            if data[:2] == b"\x00\x01" or data[:2] == b"\x00\x02":
+                self.expect(17, sender, int.from_bytes(sport, "big"), app)
+            return
+        if not 65 <= data[0] <= 90 and data[0] != 0x76:
+            return
+        for ip, port in detect.sdp_told(data):
+            self.expect(17, ip, port, detect.RTP)
+        if app == detect.RTSP:
+            port = detect.rtsp_port(data, b"client_port=")
+            if port:
+                self.expect(17, self.ip_list[r[IPB - d]] if data.startswith(b"RTSP/") else sender, port, detect.RTP)
+            port = detect.rtsp_port(data, b"server_port=")
+            if port:
+                self.expect(17, sender, port, detect.RTP)
+
+    def announced(self, r, d, proto, sport, dport, head=b"", n=0):
+        """Name a stream that starts at an endpoint another stream announced; a TCP one uses it up."""
+        for ip, port in ((r[IPB - d], dport), (r[IPA + d], sport)):
+            key = bytes((proto,)) + self.ip_list[ip] + port
+            told = self.told.get(key)
+            if told is None or abs(self.prev_ts - told[1]) > TOLD_TIME:
+                continue
+            if proto == 6:
+                del self.told[key]
+            elif not detect.fits(told[0], head, n):
+                continue
+            r[APP] = told[0]
+            return
 
     def give_up(self, fk):
         """The first fragment of this datagram is not coming: its other fragments are a flow without ports."""
@@ -1387,14 +1456,31 @@ class Scanner:
 
     def take(self, r, d, buf, pay, pend, seq, sport, dport):
         """A TCP payload whose turn it is."""
-        if r[W0 + d] != 2:
+        opened = r[W0 + d] == 2
+        if not opened:
             self.payload(r, d, buf, pay, pend, seq, sport, dport)
         elif r[APP] == 2 and not r[MARK] & LOGIN:
             self.later_request(r, d, buf, pay, min(pend, pay + LOGIN_HEAD))
+        if r[APP] in _TELL:
+            self.tell(r, d, bytes(buf[pay:min(pend, pay + TOLD_HEAD)]), sport)
         if r[LOG] and r[APP] != 2:
             self.login(r, buf, pay, pend)
         if r[LATER]:
             self.later_hello(r, d, buf, pay, pend, seq)
+        app = r[APP]
+        if app == 2:
+            if r[WEB] & (HEAD_OPEN | KIND) or 65 <= buf[pay] <= 90:
+                self.web(r, d, buf, pay, pend, opened)
+        elif 5 <= app <= 8:
+            tried, refused = detect.mail_login(app, buf[pay:min(pend, pay + 512)], bool(r[WEB] & TRIED))
+            r[WEB] = r[WEB] | TRIED if tried else r[WEB] & ~TRIED
+            if refused:
+                r[FACT] |= detect.DENIED
+        elif app == detect.SMB or app == detect.NETBIOS:
+            if buf[pay] == 0 and buf[pay + 5:min(pend, pay + 8)] == b"SMB":
+                r[FACT] |= detect.smb_facts(bytes(buf[pay:pend]))
+        elif app == detect.KERBEROS:
+            self.ticket(r, d, bytes(buf[pay:pend]), seq)
         if r[APP] == 3:
             s = self.ssh.get(r[FID])
             if s is not None and s[6] == 0:
@@ -1403,6 +1489,93 @@ class Scanner:
                 s[2 + d] += 1
                 if s[2] + s[3] >= SSH_WINDOW:
                     s[6] = 1
+
+    def web(self, r, d, buf, pay, pend, opened):
+        """A payload of an HTTP stream: an answer, the body it announced, a request or the rest of its head."""
+        state = r[WEB]
+        if pend - pay >= 12 and buf[pay:pay + 7] == b"HTTP/1.":
+            self.answer(r, d, bytes(buf[pay:pend]))
+        elif state & KIND and (state & BODY_FROM_1 != 0) == (d == 1):
+            self.body(r, d, bytes(buf[pay:pend]), (state & KIND) >> KIND_SHIFT, state & ENCODED, state & CHUNKED)
+        elif opened and (state & HEAD_OPEN or buf[pay:min(pend, pay + 8)].startswith(_HTTP)):
+            head = bytes(buf[pay:min(pend, pay + HTTP_CAP)])
+            if head.startswith(_HTTP):
+                state &= ~(TRIED | HEAD_OPEN | BODY)
+            i = _head_end(head)
+            if detect.credentials((head if i < 0 else head[:i]).lower()):
+                state |= TRIED
+            r[WEB] = state | HEAD_OPEN if i < 0 else state & ~HEAD_OPEN
+
+    def answer(self, r, d, data):
+        """The head of an HTTP answer: a login refused, and what its body has to be."""
+        r[WEB] &= ~(BODY | HEAD_OPEN)
+        status = data[9:12]
+        if not b"200" <= status <= b"599":
+            return
+        i = _head_end(data[:HTTP_CAP])
+        low = data[:i if i >= 0 else HTTP_CAP].lower()
+        if (status == b"401" or status == b"407") and r[WEB] & TRIED and not detect.login_goes_on(low):
+            r[FACT] |= detect.DENIED
+        r[WEB] &= ~TRIED
+        if i < 0 or status == b"204" or status == b"304":
+            return
+        i = data.find(b"\n", data.find(b"\n", i) + 1) + 1
+        kind, encoded, chunked = detect.body_kind(low)
+        self.body(r, d, data[i:], kind, encoded, chunked)
+
+    @staticmethod
+    def body(r, d, data, kind, encoded, chunked):
+        """The start of an HTTP body, awaited in the next payload while nothing of it is here."""
+        r[WEB] &= ~BODY
+        if chunked and data:
+            data = detect.after_chunk_size(data)
+            chunked = False
+        if data:
+            r[FACT] |= detect.body_facts(data, kind, bool(encoded))
+        else:
+            r[WEB] |= kind << KIND_SHIFT | (CHUNKED if chunked else 0) | (ENCODED if encoded else 0) \
+                | (BODY_FROM_1 if d else 0)
+
+    def ticket(self, r, d, data, seq):
+        """Kerberos over TCP: a message after its length, a cut request is kept until the rest comes."""
+        sk = (r[FID] << 1) | d
+        kept = self.tickets.pop(sk, None)
+        nxt = (seq + len(data)) & _SEQ
+        if kept is not None:
+            ahead = (seq - kept[0]) & _SEQ
+            if ahead >= _SEQ_HALF:
+                self.tickets[sk] = kept
+                return
+            if ahead == 0:
+                data = kept[1] + data
+        if len(data) < 6 or (data[4] != 0x6C and data[4] != 0x7E):
+            return
+        size = 4 + int.from_bytes(data[:4], "big")
+        if size <= len(data):
+            self.kerberos(r, data[4:size])
+        elif size <= STREAM_CAP:
+            if len(self.tickets) >= MAX_TICKETS:
+                self.tickets.clear()
+            self.tickets[sk] = (nxt, data)
+
+    def kerberos(self, r, message):
+        got, service = detect.kerberos_facts(message)
+        r[FACT] |= got
+        if service and not r[NAME]:
+            r[NAME] = self.sid(fp.printable(service))
+
+    def certificate(self, r, der):
+        """The leaf certificate a server sent in the clear, against the name asked for and the time."""
+        der = bytes(der)
+        cert = self.certs.get(der)
+        if cert is None:
+            cert = detect.certificate(der)
+            if cert is None:
+                return
+            if len(self.certs) < 4096 and len(der) <= 16384:
+                self.certs[der] = cert
+        host = self.string_list[r[NAME]].encode("ascii", "replace") if r[WEB] & NAMED else b""
+        r[FACT] |= detect.certificate_facts(cert, host, self.prev_ts)
 
     def hold(self, sk, segment):
         held = self.ahead.get(sk)
@@ -1452,6 +1625,11 @@ class Scanner:
             return
         elif w == DNS_NEXT:
             self.dns_tcp(r, d, buf, pay, pend, nxt)
+            return
+        elif w == COTP_NEXT:
+            r[W0 + d] = 2
+            if not r[APP]:
+                self.named(r, d, buf, pay, pend, nxt, sport, dport)
             return
         elif w >= LOOKING:
             if not 65 <= buf[pay] <= 90 or _http_opening(buf, pay, pend) != HTTP_HEAD:
@@ -1546,6 +1724,8 @@ class Scanner:
         elif a:
             if a & detect.LOGIN:
                 r[MARK] |= LOGIN
+            if a & detect.SSL2 and not r[APP]:
+                r[TLSV] = 2
             a &= 0xFF
             if not r[APP] or ((a == 5 or a == 6) and (r[APP] == 5 or r[APP] == 6)):
                 if not r[APP] and a in detect.HANDS_OVER:
@@ -1555,6 +1735,8 @@ class Scanner:
                     r[LOG] = LOGIN_WINDOW
                 elif a == detect.TELNET:
                     r[LOG] = TELNET_WINDOW
+        elif not r[APP] and detect.cotp_opens(bytes(buf[pay:min(pend, pay + 8)]), n):
+            r[W0 + d] = COTP_NEXT
 
     def later_hello(self, r, d, buf, pay, pend, seq):
         """A payload packet after an opening that may hand over to TLS: a hello that starts it is read."""
@@ -1611,8 +1793,10 @@ class Scanner:
                 if h is not None:
                     r[JA3] = self.sid(h["ja3"])
                     r[JA4] = self.sid(h["ja4"])
+                    r[WEB] &= ~NAMED
                     if h["sni"]:
                         r[NAME] = self.sid(h["sni"])
+                        r[WEB] |= NAMED
                     r[APP] = app
                 return True
             if t == 2:
@@ -1634,6 +1818,7 @@ class Scanner:
                             r[JA4X] = self.sid(x)
                         if fp.self_issued(body[6:6 + cl]):
                             r[MARK] |= SELFSIGNED
+                        self.certificate(r, body[6:6 + cl])
                 return True
             elif t == 14:
                 return True
@@ -1661,6 +1846,9 @@ class Scanner:
             if r[APP] == 2 and data.startswith(b"CONNECT "):
                 r[LATER] = LATER_PACKETS
             self.request_login(r, d, data, i)
+            if r[APP] == 2:
+                tried = detect.credentials(bytes(data[:i]).lower())
+                r[WEB] = r[WEB] | TRIED if tried else r[WEB] & ~TRIED
         return True
 
     def request_login(self, r, d, data, i):
@@ -1816,6 +2004,8 @@ class Scanner:
                     self.queries[text] = 1
             return True
         if flags & 0x000F == 3 and text and mode == 0:
+            if detect.failed_name(text):
+                r[FACT] |= detect.NXDOMAIN
             if text in self.nx:
                 self.nx[text] += 1
             elif len(self.nx) < MAX_DNS_NAMES:
@@ -2368,7 +2558,8 @@ class Scanner:
             ("app", "B"), ("tlsv", "H"), ("name", "I"), ("ja3", "I"), ("ja3s", "I"), ("ja4", "I"),
             ("ja4s", "I"), ("ja4h", "I"), ("ja4x", "I"), ("ja4t", "I"), ("ja4ts", "I"), ("ja4ssh", "I"),
             ("l2", "I"), ("mark", "B"), ("tun", "I"), ("ta", "I"), ("tb", "I"), ("vlan", "H"),
-            ("hassh", "I"), ("hasshs", "I"), ("tid", "I"), ("retr", "H"), ("ending", "B"))}
+            ("hassh", "I"), ("hasshs", "I"), ("tid", "I"), ("retr", "H"), ("ending", "B"),
+            ("fact", "B"))}
         unread = []
         for r, key in zip(recs, self.keys):
             if not r[IPA]:
@@ -2427,6 +2618,7 @@ class Scanner:
             cols["tid"].append(r[TID])
             cols["retr"].append(min(r[RETR], 0xFFFF))
             cols["ending"].append(self.ending(r, proto, x, y))
+            cols["fact"].append(r[FACT])
 
         def dump(name, arr):
             if sys.byteorder == "big":

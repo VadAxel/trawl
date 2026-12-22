@@ -782,8 +782,8 @@ def test_filter_errors_say_what_would_be_right(cap):
     _, se, _ = cap
     for q, says in (("prot:tcp", "unknown key: prot, closest: proto"), ("upload>10MB", "unknown key: upload, closest: up"),
                     ("porr:1", "closest: port"), ("zzzz:1", "unknown key: zzzz$"), ("is:beacn", "is:beacn: closest: beacon$"),
-                    ("is:uplaod", "closest: upload"), ("is:zzzz", "is:zzzz: one of lead noise bad .* guess fanout$"),
-                    ("is:", "is: one of lead noise bad .* guess fanout$"), ("ip:10.0.0.300", "not an address: 10.0.0.300"),
+                    ("is:uplaod", "closest: upload"), ("is:zzzz", "is:zzzz: one of lead noise bad .* guess fanout drop .* long$"),
+                    ("is:", "is: one of lead noise bad .* guess fanout drop .* long$"), ("ip:10.0.0.300", "not an address: 10.0.0.300"),
                     ("client:1.2.3.4.5", "not an address"), ("server:10.0.0.0/40", "not an address: 10.0.0.0/40"),
                     ("ip:10.0.0.1,dead.beef", "not an address: dead.beef"), ("src:12345", "not an address"),
                     ("client:ws-050", "client: takes an address.* name:"), ("server:dc01.corp.example", "name:"),

@@ -17,7 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import compare, decode, engine, engine_py, export, extract, tlsdec
+from . import compare, decode, engine, engine_py, export, extract, opened, tlsdec
 from .engine_py import Cancelled, CaptureError
 from .search import FilterError, Pending
 from .session import FLAGS, open_session
@@ -27,7 +27,7 @@ _WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 _TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
           ".css": "text/css; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}
 _CAPTURE = re.compile(r"\.(pcap|pcapng|cap|dmp)\d*(\.|$)|\.(gz|bz2|xz|zst)$", re.I)
-_KEYLOG = re.compile(r"key.?log|sslkey|\.keys$", re.I)
+_KEYLOG = re.compile(r"key.?log|sslkey|\.(keys?|pem|p8)$", re.I)
 _KEYLINE = re.compile(rb"^(CLIENT_RANDOM|(CLIENT|SERVER)_(EARLY_|HANDSHAKE_)?TRAFFIC_SECRET(_\d)?|(EARLY_)?EXPORTER_SECRET)"
                       rb" [0-9a-fA-F]{64} [0-9a-fA-F]{32,}\s*$", re.M)
 KEYLOG_BYTES = 256 << 20
@@ -81,6 +81,7 @@ HELP_KEYS = (
     ("tls", "TLS version: tls:1.2 tls<1.3"),
 ) + _FINGERPRINT_HELP + (
     ("fp", "any fingerprint: fp:<value>"),
+    ("fpname", 'label of a known fingerprint: fpname:curl fpname:"cobalt strike"'),
     ("bytes", "bytes both ways: bytes>1MB"),
     ("up", "bytes from the client: up>10k"),
     ("down", "bytes from the server: down<500"),
@@ -104,7 +105,7 @@ HELP_KEYS = (
     ("hex", 'bytes: hex:deadbeef hex:"de ad ?? ef" hex:"de [2-4] ef" hex:"|16 03|GET|0d 0a|"'),
     ("bits", 'bit by bit, x for either: bits:"1101xxxx 10101101"'),
     ("b64", "the text inside base64, not across a line break: b64:secret"),
-    ("re", 'regular expression over one packet: re:"/pass(word)?=\\w+/i"'),
+    ("re", 'regular expression over a packet and on into the next: re:"/pass(word)?=\\w+/i"'),
 )
 _FLAG_HELP = {
     "lead": "worth a look first: one strong flag, or two weak ones that fit together",
@@ -129,8 +130,14 @@ _FLAG_HELP = {
     "dnstun": "many different names under one domain",
     "icmptun": "ICMP that carries data",
     "frag": "IP fragments",
-    "guess": "many sessions to one login service in a short time",
+    "guess": "a login service tried many times, refusing many times, or tried on many servers",
     "fanout": "one client to several hosts on remote-admin ports",
+    "drop": "a program sent over HTTP or SMB, or a body from outside that is not the type it claims",
+    "certname": "a certificate that does not cover the name asked for",
+    "expired": "a certificate used outside its dates",
+    "nxdomain": "one client asking for many names that do not exist",
+    "roast": "one client asking for RC4 tickets of several services",
+    "long": "open for an hour or more to a rare outside server",
 }
 HELP_FLAGS = tuple((flag, _FLAG_HELP.get(flag, "")) for flag in FLAGS)
 HELP_GROUPS = (
@@ -348,16 +355,16 @@ class App:
 
     @staticmethod
     def is_keylog(path):
-        """Does the file hold TLS keys (the NSS key log format) rather than packets?  A capture never does."""
+        """Does the file hold TLS keys (an NSS key log or an RSA private key in PEM) rather than packets?  A capture never does."""
         try:
             with regular(path) as fh:
                 head = fh.read(1 << 16)
         except OSError:
             return False
-        return not _is_capture(head) and bool(_KEYLINE.search(head))
+        return not _is_capture(head) and bool(_KEYLINE.search(head) or tlsdec.rsa_keys(head))
 
     def add_keys(self, path):
-        """Take the TLS keys of a key log file.  -> how many sessions the open capture now has keys for."""
+        """Take the TLS keys of a key log or private key file.  -> how many sessions the open capture now has keys for."""
         with regular(path) as fh:
             text = fh.read(KEYLOG_BYTES)
         with self.lock:
@@ -367,6 +374,7 @@ class App:
                 if s is not None:
                     s.keys.add(text)
                     self._drop_wide(s)
+                    s.map = Map()
             return len(self.session.keys) if self.session is not None else 0
 
     @staticmethod
@@ -575,8 +583,8 @@ class App:
             return out
         if name == "hits":
             with self.lock:
-                got = s.hits(q, offset, limit)
-            got["rows"] = decode.hit_rows(s, reader, got["rows"])
+                got = s.hits(q, offset, limit, True)
+            got["rows"] = opened.hit_rows(s, reader, got["rows"])
             if not got.get("warning"):
                 got.pop("warning", None)
             return got

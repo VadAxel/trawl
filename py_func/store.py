@@ -13,7 +13,8 @@ COLUMNS = (
     ("app", "B"), ("tlsv", "H"), ("name", "I"), ("ja3", "I"), ("ja3s", "I"), ("ja4", "I"), ("ja4s", "I"),
     ("ja4h", "I"), ("ja4x", "I"), ("ja4t", "I"), ("ja4ts", "I"), ("ja4ssh", "I"), ("l2", "I"),
     ("mark", "B"), ("tun", "I"), ("ta", "I"), ("tb", "I"), ("vlan", "H"),
-    ("hassh", "I"), ("hasshs", "I"), ("tid", "I"), ("retr", "H"), ("ending", "B"))
+    ("hassh", "I"), ("hasshs", "I"), ("tid", "I"), ("retr", "H"), ("ending", "B"),
+    ("fact", "B"))
 EXT = {"B": "u8", "H": "u16", "I": "u32", "Q": "u64", "d": "f64", "q": "i64"}
 FINGERPRINTS = ("ja3", "ja3s", "ja4", "ja4s", "ja4h", "ja4x", "ja4t", "ja4ts", "ja4ssh", "hassh", "hasshs")
 

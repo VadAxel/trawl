@@ -1,7 +1,7 @@
 //! The lens pass: flags that need the whole capture.
 //!
-//! Mirrors Session._lenses_py in py_func/session.py for thin, rare, beacon (with its period), rare
-//! fingerprint, scan, upload, guess, fanout, icmptun and lead, and must give the same flags and periods
+//! Mirrors Session._lenses_py in py_func/session.py for thin, rare, long, beacon (with its period), rare
+//! fingerprint, scan, upload, guess, roast, fanout, icmptun and lead, and must give the same flags and periods
 //! bit for bit (tests/test_engines.py compares them).  Python writes what only it knows into the work
 //! folder: the flags so far (flags.u32), the own label of every flow (label.u32) and its name with
 //! what DNS lent it (name.u32), the kind of every host (kind.u8) and the limits and flag bits by name
@@ -82,6 +82,7 @@ struct Scan {
     bp: Vec<u16>,
     proto: Vec<u8>,
     app: Vec<u8>,
+    fact: Vec<u8>,
     t0: Vec<f64>,
     t1: Vec<f64>,
     pka: Vec<u64>,
@@ -330,6 +331,76 @@ fn upload(s: &Scan, bytes: u64, ratio: u64) -> Vec<u32> {
     out
 }
 
+/// (the client and more, when, what is counted, flow)
+type Event = ((u32, u32), f64, u32, u32);
+
+/// The flows of every window of one key with at least `least` different things counted.
+fn crowded(mut events: Vec<Event>, least: u64, window: f64) -> Vec<u32> {
+    events.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then((x.2, x.3).cmp(&(y.2, y.3))));
+    let mut out = Vec::new();
+    let mut seen: FxMap<u32, u32> = FxMap::default();
+    let (mut first, mut done) = (0, 0);
+    for last in 0..events.len() {
+        let (key, at, what, _) = events[last];
+        *seen.entry(what).or_insert(0) += 1;
+        while events[first].0 != key || at - events[first].1 > window {
+            let gone = events[first].2;
+            let left = seen[&gone] - 1;
+            if left == 0 {
+                seen.remove(&gone);
+            } else {
+                seen.insert(gone, left);
+            }
+            first += 1;
+        }
+        if seen.len() as u64 >= least {
+            out.extend(events[first.max(done)..=last].iter().map(|e| e.3));
+            done = last + 1;
+        }
+    }
+    out
+}
+
+/// guess: many logins one server refused one client within a short while.
+fn refused(s: &Scan, denied: u8, least: u64, window: f64) -> Vec<u32> {
+    let event = |i: usize| ((s.a[i], s.b[i]), s.t0[i], i as u32, i as u32);
+    crowded((0..s.n).filter(|&i| s.ip(i) && s.fact[i] & denied != 0).map(event).collect(), least, window)
+}
+
+/// roast: tickets with RC4 alone for several services, asked for by one client within a short while.
+fn roast(s: &Scan, asked: u8, least: u64, window: f64) -> Vec<u32> {
+    let event = |i: usize| ((s.a[i], 0), s.t0[i], s.label[i], i as u32);
+    let ticket = |i: &usize| s.ip(*i) && s.fact[*i] & asked != 0 && s.label[*i] != 0;
+    crowded((0..s.n).filter(ticket).map(event).collect(), least, window)
+}
+
+/// guess: one login port of many servers tried by one client, a few times each.
+fn spray(s: &Scan, ports: &[u16], servers: usize, sessions: usize) -> Vec<u32> {
+    let mut tries: Vec<(u32, u16, u32, u32)> = (0..s.n)
+        .filter(|&i| s.answered(i) && ports.contains(&s.bp[i]))
+        .map(|i| (s.a[i], s.bp[i], s.b[i], i as u32))
+        .collect();
+    tries.sort_unstable();
+    let mut out = Vec::new();
+    let mut few: Vec<&[(u32, u16, u32, u32)]> = Vec::new();
+    let mut from = 0;
+    while from < tries.len() {
+        let (client, port, server, _) = tries[from];
+        let size = tries[from..].iter().take_while(|t| (t.0, t.1, t.2) == (client, port, server)).count();
+        if size <= sessions {
+            few.push(&tries[from..from + size]);
+        }
+        from += size;
+        if from == tries.len() || (tries[from].0, tries[from].1) != (client, port) {
+            if few.len() >= servers {
+                out.extend(few.iter().flat_map(|group| group.iter().map(|t| t.3)));
+            }
+            few.clear();
+        }
+    }
+    out
+}
+
 /// guess: many answered sessions of one client with one login port of a server within a short while.
 fn guess(s: &Scan, ports: &[u16], least: usize, window: f64) -> Vec<u32> {
     let mut tries: Vec<(u32, u32, u16, u32)> = (0..s.n)
@@ -416,6 +487,7 @@ pub fn lenses(scan_dir: &str, work: &str) -> io::Result<()> {
         bp: u16s(&dir.join("bp.u16"))?,
         proto,
         app: fs::read(dir.join("app.u8"))?,
+        fact: fs::read(dir.join("fact.u8"))?,
         t0: f64s(&dir.join("t0.f64"))?,
         t1: f64s(&dir.join("t1.f64"))?,
         pka: u64s(&dir.join("pka.u64"))?,
@@ -440,6 +512,7 @@ pub fn lenses(scan_dir: &str, work: &str) -> io::Result<()> {
         s.b.len(),
         s.bp.len(),
         s.app.len(),
+        s.fact.len(),
         s.t0.len(),
         s.t1.len(),
         s.pka.len(),
@@ -475,6 +548,15 @@ pub fn lenses(scan_dir: &str, work: &str) -> io::Result<()> {
     let (guess_ports, fanout_ports) = (limits.list::<u16>("GUESS_PORTS")?, limits.list::<u16>("FANOUT_PORTS")?);
     let (guess_ports, fanout_ports) = (&guess_ports[..], &fanout_ports[..]);
     let (guess_min, guess_window) = (limits.int("GUESS_MIN")?.max(1) as usize, limits.float("GUESS_WINDOW")?);
+    let long_seconds = limits.float("LONG_SECONDS")?;
+    let spray_ports = limits.list::<u16>("SPRAY_PORTS")?;
+    let spray_ports = &spray_ports[..];
+    let (spray_servers, spray_sessions) =
+        (limits.int("SPRAY_SERVERS")? as usize, limits.int("SPRAY_SESSIONS")? as usize);
+    let (denied, denied_min, denied_window) =
+        (limits.bit("FACT_DENIED")? as u8, limits.int("DENIED_MIN")?, limits.float("DENIED_WINDOW")?);
+    let (asked, roast_services, roast_window) =
+        (limits.bit("FACT_ROAST")? as u8, limits.int("ROAST_SERVICES")?, limits.float("ROAST_WINDOW")?);
     let (fanout_hosts, fanout_fanin) = (limits.int("FANOUT_HOSTS")?, limits.int("FANOUT_FANIN")?);
     let bits = [
         limits.bit("THIN")?,
@@ -484,9 +566,16 @@ pub fn lenses(scan_dir: &str, work: &str) -> io::Result<()> {
         limits.bit("UPLOAD")?,
         limits.bit("GUESS")?,
         limits.bit("FANOUT")?,
+        limits.bit("GUESS")?,
+        limits.bit("GUESS")?,
+        limits.bit("ROAST")?,
         limits.bit("ICMPTUN")?,
     ];
-    let beacon_bit = limits.bit("BEACON")?;
+    let (beacon_bit, rare_bit, long_bit) = (limits.bit("BEACON")?, limits.bit("RARE")?, limits.bit("LONG")?);
+    let mut lead_app = [false; 256];
+    for app in limits.list::<u8>("LEAD_APPS")? {
+        lead_app[app as usize] = true;
+    }
     let (lead, lead_alone, lead_pairs) =
         (limits.bit("LEAD")?, limits.bit("LEAD_ALONE")?, limits.list::<u32>("LEAD_PAIRS")?);
 
@@ -500,6 +589,9 @@ pub fn lenses(scan_dir: &str, work: &str) -> io::Result<()> {
             t.spawn(move || upload(s, upload_bytes, upload_ratio)),
             t.spawn(move || guess(s, guess_ports, guess_min, guess_window)),
             t.spawn(move || fanout(s, fanout_ports, fanout_hosts, fanout_fanin)),
+            t.spawn(move || spray(s, spray_ports, spray_servers, spray_sessions)),
+            t.spawn(move || refused(s, denied, denied_min, denied_window)),
+            t.spawn(move || roast(s, asked, roast_services, roast_window)),
         ];
         let pings = t.spawn(move || icmptun(s, ping_packets, ping_size, ping_bytes));
         let paced = beacon(s, ports, beacon_min, beacon_jitter, beacon_shared);
@@ -518,7 +610,11 @@ pub fn lenses(scan_dir: &str, work: &str) -> io::Result<()> {
         period[i as usize] = mid as f32;
     }
     for i in (0..n).filter(|&i| s.quiet(i)) {
-        if flags[i] & lead_alone != 0 || lead_pairs.iter().any(|&pair| flags[i] & pair == pair) {
+        if flags[i] & rare_bit != 0 && ports[s.proto[i] as usize] && s.t1[i] - s.t0[i] >= long_seconds {
+            flags[i] |= long_bit;
+        }
+        let policy = s.ext(i) && lead_app[s.app[i] as usize];
+        if policy || flags[i] & lead_alone != 0 || lead_pairs.iter().any(|&pair| flags[i] & pair == pair) {
             flags[i] |= lead;
         }
     }

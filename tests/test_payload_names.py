@@ -98,6 +98,46 @@ STAMP = struct.pack("!II", 1, 1700000000)
 RESET = b"\x38" + SESSION + bytes(5)
 SMALL_INITIAL = b"\xc0\x00\x00\x00\x01\x00\x08" + SESSION + b"\x00\x18" + bytes(24)
 
+
+def _dnp3(header):
+    crc = 0
+    for x in header:
+        crc ^= x
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA6BC if crc & 1 else crc >> 1
+    return header + struct.pack("<H", crc ^ 0xFFFF)
+
+
+def _ssl2(version, ciphers=6, challenge=16):
+    body = b"\x01" + struct.pack("!HHHH", version, ciphers, 0, challenge) + bytes(range(1, 1 + ciphers + challenge))
+    return struct.pack("!H", 0x8000 | len(body)) + body
+
+
+def _enip(command, data=b"", session=0, options=0):
+    return struct.pack("<HHII8sI", command, len(data), session, 0, b"context1", options) + data
+
+
+def _sflow(samples, size, version=5):
+    head = struct.pack("!II4sIII", version, 1, ip4("10.0.0.1"), 0, 1, 1000)
+    return head + struct.pack("!III", samples, 1, size) + bytes(range(40))
+
+
+COTP_REQUEST = bytes.fromhex("0300001611e00000000100c0010ac1020100c2020102")
+COTP_CONFIRM = bytes.fromhex("0300001611d00001000200c0010ac1020100c2020102")
+S7_SETUP = bytes.fromhex("0300001902f08032010000000100080000f0000001000101e0")
+MMS_SETUP = bytes.fromhex("0300001902f0800d010000000100080000f0000001000101e0")
+READ_REGISTERS = bytes.fromhex("0001000000060103006b0003")
+DNP3_LINK = _dnp3(b"\x05\x64\x05\xc0\x01\x00\x00\x04")
+START_TRANSFER = bytes.fromhex("680407000000")
+INTERROGATION = bytes.fromhex("680e0000000064010600010000000014")
+WHO_IS = bytes.fromhex("810b000c0120ffff00ff1008")
+RDP_SYN = bytes.fromhex("ffffffff00401801ee4071dc04d004d0") + bytes(1216)
+RTMP_HELLO = b"\x03\x00\x02\x0b\x0e" + bytes(4) + bytes(x & 0xFF for x in range(1528))
+MONLIST = b"\x17\x00\x03\x2a" + bytes(4)
+READ_VARIABLES = b"\x16\x02\x00\x01" + bytes(8)
+PRINT_JOB = b"\x1b%-12345X@PJL JOB NAME = \"report\"\r\n"
+SAID = b":axel!axel@host.example.net PRIVMSG #trawl :hello\r\n"
+
 TALKS = [
     ("dns", "www.example.com", 17, 5300, [(True, QUERY), (False, ANSWER)]),
     ("dns", "www.example.com", 17, 443, [(True, QUERY)]),
@@ -153,6 +193,80 @@ TALKS = [
     ("", None, 17, 4433, [(True, SMALL_INITIAL + bytes(40))]),
     ("quic", None, 17, 4433, [(False, SMALL_INITIAL)]),
     ("quic", None, 17, 4433, [(False, SMALL_INITIAL + b"\xe0\x00\x00\x00\x01\x00\x00\x18" + bytes(24))]),
+    ("ftp", None, 6, 2100, [(True, b"PASV\r\n")]),
+    ("ftp", None, 6, 2100, [(False, b"227 Entering Passive Mode (192,0,2,9,156,68).\r\n")]),
+    ("", None, 6, 2100, [(False, b"227 bottles\r\n")]),
+    ("tftp", None, 17, 9999, [(True, b"\x00\x01boot.txt\x00netascii\x00tsize\x000\x00")]),
+    ("", None, 17, 9999, [(True, b"\x00\x01boot.txt\x00mail\x00tsize\x000\x00")]),
+    ("modbus", None, 6, 502, [(True, READ_REGISTERS)]),
+    ("modbus", None, 6, 9999, [(True, READ_REGISTERS)]),
+    ("modbus", None, 6, 9999, [(False, bytes.fromhex("000100000009010306022b00000064"))]),
+    ("modbus", None, 6, 9999, [(False, bytes.fromhex("000100000003018302"))]),
+    ("modbus", None, 6, 9999, [(True, bytes.fromhex("00010000000b0110000100020400010002"))]),
+    ("modbus", None, 6, 502, [(True, READ_REGISTERS + READ_REGISTERS)]),
+    ("", None, 6, 9999, [(True, READ_REGISTERS + READ_REGISTERS)]),
+    ("", None, 6, 9999, [(True, bytes.fromhex("0001000100060103006b0003"))]),
+    ("", None, 6, 9999, [(True, bytes.fromhex("0001000000060129006b0003"))]),
+    ("", None, 6, 502, [(True, bytes.fromhex("000000000006011d00000000"))]),
+    ("dnp3", None, 6, 20000, [(True, DNP3_LINK)]),
+    ("dnp3", None, 17, 9999, [(True, DNP3_LINK)]),
+    ("", None, 6, 20000, [(True, DNP3_LINK[:-1] + b"\x00")]),
+    ("s7comm", None, 6, 102, [(True, COTP_REQUEST), (False, COTP_CONFIRM), (True, S7_SETUP)]),
+    ("s7comm", None, 6, 9999, [(True, COTP_REQUEST), (False, COTP_CONFIRM), (True, S7_SETUP)]),
+    ("s7comm", None, 6, 9999, [(True, S7_SETUP)]),
+    ("", None, 6, 102, [(True, COTP_REQUEST), (False, COTP_CONFIRM), (True, MMS_SETUP), (True, S7_SETUP)]),
+    ("", None, 6, 102, [(True, COTP_REQUEST), (False, COTP_CONFIRM)]),
+    ("rdp", None, 6, 3389, [(True, COTP_REQUEST), (False, COTP_CONFIRM), (True, S7_SETUP)]),
+    ("iec104", None, 6, 9999, [(True, START_TRANSFER)]),
+    ("iec104", None, 6, 2404, [(True, INTERROGATION)]),
+    ("", None, 6, 9999, [(True, INTERROGATION)]),
+    ("", None, 6, 9999, [(True, b"\x68\x04\x07\x00\x00\x01")]),
+    ("", None, 6, 2404, [(True, b"hello\r\n")]),
+    ("enip", None, 6, 44818, [(True, _enip(0x65, b"\x01\x00\x00\x00"))]),
+    ("enip", None, 6, 9999, [(True, _enip(0x65, b"\x01\x00\x00\x00"))]),
+    ("enip", None, 6, 9999, [(True, _enip(0x6F, bytes(16), 7))]),
+    ("enip", None, 17, 44818, [(True, _enip(0x63))]),
+    ("", None, 6, 9999, [(True, _enip(0x63))]),
+    ("", None, 6, 9999, [(True, _enip(0x6F, bytes(16)))]),
+    ("", None, 6, 44818, [(True, _enip(0x65, b"\x01\x00\x00\x00", 0, 1))]),
+    ("bacnet", None, 17, 47808, [(True, WHO_IS)]),
+    ("bacnet", None, 17, 9999, [(True, WHO_IS)]),
+    ("bacnet", None, 17, 47808, [(True, b"\x81\x05\x00\x06\x00\x3c")]),
+    ("", None, 17, 9999, [(True, b"\x81\x05\x00\x06\x00\x3c")]),
+    ("", None, 17, 47808, [(True, WHO_IS + b"\x00")]),
+    ("rdp", None, 17, 3389, [(True, RDP_SYN)]),
+    ("", None, 17, 9999, [(True, RDP_SYN)]),
+    ("", None, 17, 3389, [(True, b"\xff" * 64)]),
+    ("irc", None, 6, 9999, [(False, SAID)]),
+    ("irc", None, 6, 9999, [(True, b"PRIVMSG #trawl :hello\r\n")]),
+    ("irc", None, 6, 6667, [(True, b"JOIN #trawl\r\n")]),
+    ("", None, 6, 9999, [(True, b"JOIN #trawl\r\n")]),
+    ("", None, 6, 9999, [(False, b":axel PRIVMSG #trawl :hello\r\n")]),
+    ("redis", None, 6, 6379, [(True, b"ping\r\n")]),
+    ("redis", None, 6, 6379, [(True, b"AUTH hunter2\r\n")]),
+    ("", None, 6, 9999, [(True, b"PING\r\n")]),
+    ("", None, 6, 6379, [(True, b"PINGS\r\n")]),
+    ("ntp", None, 17, 123, [(True, MONLIST)]),
+    ("ntp", None, 17, 123, [(True, READ_VARIABLES)]),
+    ("", None, 17, 9999, [(True, MONLIST)]),
+    ("", None, 17, 123, [(True, b"\x17\x00\x09\x2a" + bytes(4))]),
+    ("", None, 17, 123, [(True, b"\x16\x02\x00\x01" + bytes(6) + b"\x00\x09")]),
+    ("tls", None, 6, 9999, [(True, _ssl2(2))]),
+    ("tls", None, 6, 443, [(True, _ssl2(0x0301))]),
+    ("", None, 6, 443, [(True, _ssl2(0x0201))]),
+    ("", None, 6, 443, [(True, _ssl2(2, 7))]),
+    ("", None, 6, 443, [(True, _ssl2(2) + b"\x00")]),
+    ("sflow", None, 17, 6343, [(True, _sflow(1, 40))]),
+    ("sflow", None, 17, 9999, [(True, _sflow(1, 40))]),
+    ("", None, 17, 6343, [(True, _sflow(1, 44))]),
+    ("", None, 17, 6343, [(True, _sflow(1, 40, 6))]),
+    ("rtmp", None, 6, 1935, [(True, RTMP_HELLO[:1460]), (True, RTMP_HELLO[1460:])]),
+    ("rtmp", None, 6, 9999, [(True, RTMP_HELLO)]),
+    ("", None, 6, 9999, [(True, RTMP_HELLO[:1460])]),
+    ("", None, 6, 1935, [(True, RTMP_HELLO[:100])]),
+    ("pjl", None, 6, 9100, [(True, PRINT_JOB)]),
+    ("pjl", None, 6, 9999, [(True, b"@PJL INFO STATUS\r\n")]),
+    ("", None, 6, 9100, [(True, b"\x1b%-12345X%!PS-Adobe-3.0\r\n")]),
 ]
 
 

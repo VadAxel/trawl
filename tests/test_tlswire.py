@@ -221,7 +221,7 @@ def test_mcp_with_a_key_log(world, tmp_path):
         out = srv.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})["result"]
         return out["content"][0]["text"] if out["isError"] else json.loads(out["content"][0]["text"])
 
-    assert "not a TLS key log" in tool("open_capture", path=path, keylog=path)
+    assert "not a key log or private key" in tool("open_capture", path=path, keylog=path)
     got = tool("open_capture", path=path, keylog=keylog)
     assert got["tls_keys"] == 3 and got["flows"] == 4
     f = tool("flows", filter="dport:443")["flows"][0]["id"]

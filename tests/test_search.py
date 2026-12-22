@@ -121,7 +121,7 @@ def test_hits_point_at_the_bytes(pair):
     assert got["total"] == 1 and got["rows"][0][3] == 1
     frame, off, ln, _, flow = got["rows"][0]
     raw = bytes(a.reader.read(a.store.offsets([frame])[0])[3])
-    assert SECRET.endswith(raw[off:off + ln]) and 0 < ln < len(SECRET)
+    assert SECRET.startswith(raw[off:off + ln]) and 0 < ln < len(SECRET)
     assert decode.hit_rows(a, a.reader, got["rows"])[0][6] is True
 
     assert a.hits("find:top-secret")["total"] == 2 and a.hits("find:top-secret port:80")["total"] == 1
@@ -145,7 +145,7 @@ def test_a_search_is_kept_beside_the_scan(pair, monkeypatch):
     a, _, _ = pair
     spec = a.content_specs("find:esmtp")[0]
     assert a.match("find:esmtp")
-    path = os.path.join(a.store.folder, "s_%s.u32" % spec.key)
+    path = os.path.join(a.store.folder, "s%d_%s.u32" % (content.SEARCH_VERSION, spec.key))
     assert os.path.isfile(path) and os.path.getsize(path) == 12
 
     def never(*args, **kw):
@@ -403,7 +403,7 @@ def test_mcp_tools_answer(llm):
     hits = c.call("hits", filter="find:implant")
     assert hits["total"] == 1 and hits["hits"][0]["match"] == "implant" and hits["hits"][0]["flow"] == f["id"] and not hits["more_exist"]
     split = c.call("hits", filter='text:"=%s" port:8080' % SECRET.decode())["hits"][0]
-    assert split["continues_from_earlier_packets"] is True
+    assert split["continues_in_later_packets"] is True
     assert "content term" in c.call("hits", filter="port:80")["error"]
     frame = hits["hits"][0]["frame"]
     packets = c.call("packets", flow=f["id"])
@@ -611,11 +611,11 @@ def test_the_list_of_hits_is_read_a_page_at_a_time(tmp_path, monkeypatch):
         got = s.hits(q, 0, 1000)
         assert got["rows"] == want and got["total"] == len(want), q
         assert s.hits(q, 3, 4)["rows"] == want[3:7] and s.hits(q, len(want), 5)["rows"] == []
-    rows = s.hits("hex:6161 port:7000")["rows"]
+    rows = s.hits("(hex:6161 or text:=aaa) port:7001")["rows"]
     lengths_at = {}
     for frame, off, ln, earlier, _ in rows:
         lengths_at.setdefault((frame, off), []).append((ln, earlier))
-    assert [(1, 1), (2, 0)] in lengths_at.values()
+    assert [(2, 0), (3, 0)] in lengths_at.values()
     made = []
     monkeypatch.setattr(search.Hits, "row", lambda h, k, make=search.Hits.row: made.append(k) or make(h, k))
     page = s.hits("hex:6161 -port:7002", 2, 3)

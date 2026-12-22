@@ -10,9 +10,10 @@ import operator
 import os
 import threading
 from array import array
+from bisect import bisect_left, bisect_right
 from itertools import compress, islice
 
-from . import content, engine
+from . import content, engine, opened
 from .engine_py import Cancelled, CaptureError
 
 SYNC_PACKETS = 300_000
@@ -57,7 +58,7 @@ class Hits:
         self.flow_of = flow_of
 
     def row(self, k):
-        """One hit as a list shows it: (frame, offset, length, began in earlier packets, flow)."""
+        """One hit as a list shows it: (frame, offset, length, goes on in later packets, flow)."""
         frame, what = self.frame[k], self.what[k]
         return (frame, self.off[k], what & 0x7FFF, what >> 15 & 1, self.flow_of[frame])
 
@@ -80,6 +81,10 @@ class Listed:
 
     def __init__(self, hits, at):
         self.hits, self.at = hits, at
+
+    def upto(self, frame):
+        """How many rows there are up to and with a frame."""
+        return bisect_left(self.at, bisect_right(self.hits.frame, frame))
 
     def __len__(self):
         return len(self.at)
@@ -149,6 +154,9 @@ class Searcher:
         self.found = {}
         self.jobs = {}
         self.digesting = None
+        self.decrypted = {}
+        self.closed = ((), frozenset())
+        self.may_open = None
 
     def _wait(self, job, block, forget):
         """A job that failed says so to who asks next; after that it is run anew, unless that is no use."""
@@ -185,7 +193,7 @@ class Searcher:
         Hits.warning says what went wrong on the way to them ("" when nothing did).
         """
         s = self.session
-        path = os.path.join(s.store.folder, "s_%s.u32" % spec.key)
+        path = os.path.join(s.store.folder, "s%d_%s.u32" % (content.SEARCH_VERSION, spec.key))
         with self.lock:
             got = self.found.get(spec.key)
             if got is not None:
@@ -207,6 +215,55 @@ class Searcher:
                 got = self.found[spec.key] = Hits(path, s.store.pkt_flow())
                 got.warning = job.warning
             return got
+
+    def keys(self):
+        """What tells the keys of now from those of before; empty without keys."""
+        return opened.state(getattr(self.session, "keys", None))
+
+    def flows(self, spec, block=False):
+        """The streams a term matches in, in their packets or in what the keys open."""
+        return self.hits(spec, block).flows | self.opened(spec, block).flows
+
+    def _unread(self, keys, before):
+        """The streams that these keys may open and that were not read to their end before."""
+        if self.may_open is None:
+            self.may_open = opened.candidates(self.session.store)
+        closed = self.closed[1] if self.closed[0] == keys else ()
+        whole = before.whole if before else ()
+        return [f for f in self.may_open if f not in whole and f not in closed]
+
+    def opened(self, spec, block=False):
+        """-> opened.Found for a pattern.Spec: where it matched in decrypted bytes.  Raises Pending like hits.
+
+        Keys added since the last time are used for the streams that were not read to their end with those before.
+        """
+        keys = self.keys()
+        if not keys:
+            return opened.NOTHING
+        with self.lock:
+            before = self.decrypted.get(spec.key)
+            if before is not None and before.keys == keys:
+                return before
+            job = self.jobs.get((spec.key, keys))
+            if job is None:
+                todo = self._unread(keys, before)
+                found = opened.Found(keys, before)
+                if not todo:
+                    self.decrypted[spec.key] = found
+                    return found
+
+                def run(j):
+                    opened.search(self.session, spec, todo, found, j.progress, j.stop.is_set)
+                    j.found, j.shut = found, set() if found.died else set(todo) - found.opens - found.failed
+                self._make_way()
+                job = self.jobs[spec.key, keys] = _Job("decrypted", run)
+        self._wait(job, block, self._forget_search((spec.key, keys)))
+        with self.lock:
+            if self.jobs.pop((spec.key, keys), None) is job:
+                self.decrypted[spec.key] = job.found
+                kept = self.closed[1] if self.closed[0] == keys else frozenset()
+                self.closed = (keys, kept | job.shut)
+            return job.found
 
     def digest(self, block=False):
         """Make sure the d_* files exist.  Raises Pending while they are being written."""
